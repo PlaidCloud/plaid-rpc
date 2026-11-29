@@ -9,3 +9,4 @@ orjson
 SQLAlchemy<2.1  # 2.1 renamed ORMSelectCompileState; snowflake-sqlalchemy breaks at import
 toolz
 urllib3
+truststore>=0.10  # PlaidXLConnect only: verify against the OS trust store (corporate proxy CAs)

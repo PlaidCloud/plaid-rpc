@@ -3,12 +3,18 @@
 
 import asyncio
 import logging
-import pprint
+import sys
 
 import orjson as json
 from toolz.dicttoolz import merge
 
 from plaidcloud.rpc.remote.rpc_common import call_as_coroutine, next_call_id
+
+
+def _describe(rpc_args):
+    """Method and parameter names of a request, for error logs. Never the values: they can be credentials."""
+    params = rpc_args.get('params')
+    return f"method={rpc_args.get('method')} params={sorted(params) if isinstance(params, dict) else None}"
 
 
 __author__ = "Paul Morel"
@@ -127,7 +133,7 @@ async def execute_json_rpc(msg, auth_id, version=1, base_path=BASE_MODULE_PATH, 
         try:
             rpc_args = await asyncio.to_thread(json.loads, msg)
         except:
-            logger.exception(f'Request parse error: {msg}')
+            logger.exception('Request parse error')
             return {
                 'id': None,
                 'ok': False,
@@ -203,7 +209,7 @@ async def execute_json_rpc(msg, auth_id, version=1, base_path=BASE_MODULE_PATH, 
         try:
             callable_object = get_callable_object(describe_method, version, base_path=base_path, logger=logger)[0]
         except:
-            logger.exception("No module \n" + pprint.pformat(rpc_args))
+            logger.exception("No module \n" + _describe(rpc_args))
             # No module
             return {
                 'id': id,
@@ -229,7 +235,7 @@ async def execute_json_rpc(msg, auth_id, version=1, base_path=BASE_MODULE_PATH, 
         callable_object, required_scope, default_error, is_streamed, use_thread = get_callable_object(method, version, base_path=base_path, logger=logger)
         logger.debug('Found JSON-RPC module and method')
     except:
-        logger.exception("No module \n" + pprint.pformat(rpc_args))
+        logger.exception("No module \n" + _describe(rpc_args))
         # No module
         return {
             'id': id,
@@ -291,8 +297,8 @@ async def execute_json_rpc(msg, auth_id, version=1, base_path=BASE_MODULE_PATH, 
         result, error = await call_as_coroutine(
             callable_object, default_error, use_thread, is_streamed, auth_id.get('system_user', False), logger, **all_params
         )
-    except TypeError:
-        logger.exception("Type Error \n" + pprint.pformat(rpc_args))
+    except TypeError as e:
+        logger.error("Type Error %s: %s", _describe(rpc_args), type(e).__name__)
         # Check the callable object and make sure all the required args are present
         args = get_args_from_callable(callable_object)
 
@@ -334,10 +340,11 @@ async def execute_json_rpc(msg, auth_id, version=1, base_path=BASE_MODULE_PATH, 
                 }
             }
     except asyncio.exceptions.TimeoutError:
-        logger.exception("Timeout Error \n" + pprint.pformat(rpc_args))
+        logger.error("Timeout Error %s", _describe(rpc_args))
         raise
     except:
-        logger.exception("Unspecified error \n" + pprint.pformat(rpc_args))
+        # Type only: the message and traceback can carry parameter values (pydantic's input_value=).
+        logger.error("Unspecified error %s: %s", _describe(rpc_args), sys.exc_info()[0].__name__)
         return {
             'id': id,
             'ok': False,

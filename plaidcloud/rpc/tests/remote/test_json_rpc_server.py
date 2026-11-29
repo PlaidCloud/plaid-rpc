@@ -454,3 +454,41 @@ class TestStartFinishLogPairing:
         first = self._run_logged(msg)[1][0]
         second = self._run_logged(msg)[1][0]
         assert first != second
+
+
+class TestErrorLogsDoNotLeakParams:
+
+    @staticmethod
+    def _logged(msg):
+        logger = mock.Mock()
+        asyncio.run(execute_json_rpc(msg, auth_id={'scopes': ['public']}, logger=logger))
+        return ' '.join(str(c) for c in logger.method_calls)
+
+    def test_secret_param_values_are_not_logged(self):
+        logged = self._logged({'id': 1, 'jsonrpc': '2.0', 'method': 'nope/missing',
+                               'params': {'password': 'hunter2-secret', 'name': 'n'}})
+        assert 'hunter2-secret' not in logged
+        assert "params=['auth_id', 'name', 'password']" in logged
+
+    def test_unparseable_request_body_is_not_logged(self):
+        assert 'hunter2-secret' not in self._logged('{"params": {"password": "hunter2-secret"')
+
+    def test_a_validation_error_carrying_the_secret_is_not_logged(self):
+        class ValidationError(ValueError):
+            pass
+
+        @rpc_method()
+        async def my_rpc_fn(auth_id, password):
+            # pydantic's ValidationError text includes input_value=<the offending value>
+            raise ValidationError(f"1 validation error\n  Input should be a valid integer [input_value='{password}']")
+
+        logger = mock.Mock()
+        with mock.patch('plaidcloud.rpc.remote.json_rpc_server.get_callable_object',
+                        return_value=(my_rpc_fn, None, None, False, False)):
+            result = asyncio.run(execute_json_rpc(
+                {'id': 1, 'jsonrpc': '2.0', 'method': 'm', 'params': {'password': 'hunter2-secret'}},
+                auth_id={'scopes': ['public']}, logger=logger))
+        assert result['error']['code'] == -32603
+        logged = ' '.join(str(c) for c in logger.method_calls)
+        assert 'hunter2-secret' not in logged
+        assert 'ValidationError' in logged

@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 
-import concurrent.futures
 import contextlib
 import io
 import json
@@ -18,6 +17,7 @@ import trustme
 import urllib3
 
 from plaidcloud.rpc.connection import jsonrpc
+from plaidcloud.rpc.file_helpers import private_download_folder
 from plaidcloud.rpc.connection.jsonrpc import (
     STREAM_ENDPOINTS,
     DownloadCancel,
@@ -255,6 +255,11 @@ class TestSimpleRPC:
         with mock.patch.object(jsonrpc, 'http_json_rpc'):
             rpc = SimpleRPC('token', uri='https://example.com', verify_ssl=True)
             assert rpc.verify_ssl is True
+
+    @pytest.mark.parametrize('kwargs', [{}, {'verify_ssl': None}])
+    def test_verify_ssl_defaults_to_true(self, kwargs):
+        with mock.patch.object(jsonrpc, 'http_json_rpc'):
+            assert SimpleRPC('token', uri='https://example.com', **kwargs).verify_ssl is True
 
     def test_verify_ssl_false(self):
         with mock.patch.object(jsonrpc, 'http_json_rpc'):
@@ -518,7 +523,7 @@ class TestHttpJsonRpcFireAndForget:
 @pytest.fixture
 def download_folder(tmp_path, monkeypatch):
     """Streamed downloads land in a folder of the test's own, so a file left behind shows."""
-    monkeypatch.setattr(jsonrpc, 'download_folder', str(tmp_path))
+    monkeypatch.setattr(jsonrpc, 'private_download_folder', lambda: str(tmp_path))
     return tmp_path
 
 
@@ -1141,18 +1146,31 @@ def test_a_cancel_made_during_the_tls_handshake_takes_effect_once_it_completes(m
         close()
 
 
-class TestEnsureDownloadFolder:
-    def test_concurrent_creation_does_not_raise(self, tmp_path, monkeypatch):
-        threads_n = 16
-        for trial in range(30):
-            monkeypatch.setattr(jsonrpc, 'download_folder', str(tmp_path / f'trial{trial}' / 'download'))
-            barrier = threading.Barrier(threads_n)
-            with concurrent.futures.ThreadPoolExecutor(threads_n) as pool:
-                futures = [pool.submit(self._create_after, barrier) for _ in range(threads_n)]
-            for future in futures:
-                future.result()  # re-raises a losing thread's FileExistsError
+def test_a_download_lands_in_the_private_download_folder(tmp_path, monkeypatch):
+    import stat
+    import tempfile
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    path = jsonrpc._download_to_a_temp_file(_download_response(io.BytesIO(b'a,b\n1,2\n')))
+    assert os.path.dirname(path) == private_download_folder()
+    assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
+    with open(path, 'rb') as fp:
+        assert fp.read() == b'a,b\n1,2\n'
+
+
+class TestRPCRetryCertificateFailures:
 
     @staticmethod
-    def _create_after(barrier):
-        barrier.wait()
-        jsonrpc._ensure_download_folder()
+    def _ssl_error(cause):
+        error = urllib3.exceptions.SSLError(cause)
+        error.__cause__ = cause
+        return error
+
+    def test_a_failed_certificate_verification_is_raised_not_retried(self):
+        error = self._ssl_error(ssl.SSLCertVerificationError('self-signed certificate'))
+        with pytest.raises(urllib3.exceptions.SSLError) as raised:
+            RPCRetry().increment('POST', '/', error=error)
+        assert raised.value is error
+
+    def test_other_connection_errors_are_still_retried(self):
+        retry = RPCRetry().increment('POST', '/', error=self._ssl_error(ssl.SSLError('handshake failure')))
+        assert isinstance(retry, RPCRetry)

@@ -87,13 +87,20 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
         return message
 
     try:
-        text_keys = {
-            col[1]
-            for col in string.Formatter().parse(message)
-            if col[1] is not None
-        }
+        fields = [col for col in string.Formatter().parse(message) if col[1] is not None]
     except ValueError as e:
         raise VariableSubstitutionError(f'Error trying to apply variables to string {message}: {e!s}') from e
+
+    # A width or precision of 4+ digits ({p:>300000000}) can allocate unbounded memory, and a conversion or
+    # attribute/index lookup ({p.__class__}, {p[0]}) can reach into the substituted objects. Ordinary specs
+    # such as {entity:0>4} or {n:,.0f} stay allowed.
+    for _, name, spec, conversion in fields:
+        if conversion or '.' in name or '[' in name or (spec and ('{' in spec or re.search(r'\d{4}', spec))):
+            raise VariableSubstitutionError(
+                f'Variable not allowed: conversions, attribute or index lookups, nested fields and widths '
+                f'over 999 are rejected: {{{name}{"!" + conversion if conversion else ""}{":" + spec if spec else ""}}}'
+            )
+    text_keys = {name for _, name, _, _ in fields}
 
     bad_keys = [k for k in text_keys if k not in variables]
     if bad_keys:

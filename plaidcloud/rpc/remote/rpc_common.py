@@ -268,7 +268,8 @@ async def call_as_coroutine(function, default_error, use_thread, is_streamed, sy
             except asyncio.exceptions.TimeoutError:
                 raise
             except Exception as coro_exc:
-                logger.exception(f'Unhandled exception in RPC method {function.__name__}')
+                # Type only: the message and traceback can carry parameter values (pydantic's input_value=).
+                logger.error('Unhandled exception in RPC method %s: %s', function.__name__, type(coro_exc).__name__)
                 raise RPCError(message=_get_error_message(coro_exc), code=-32603)
         else:
             # If it's not a coroutine, we need to make it one with run_in_executor
@@ -299,7 +300,7 @@ async def call_as_coroutine(function, default_error, use_thread, is_streamed, sy
                     # RPCError with code -32603 so that it can be sent
                     # forward. It includes an entire traceback because
                     # it is an unexpected error (for system_user only)
-                    logger.exception(f'Unhandled exception in RPC method {function.__name__}')
+                    logger.error('Unhandled exception in RPC method %s: %s', function.__name__, type(sync_exc).__name__)
                     raise RPCError(message=_get_error_message(sync_exc), code=-32603)
                 else:
                     return rval
@@ -320,7 +321,7 @@ async def call_as_coroutine(function, default_error, use_thread, is_streamed, sy
     except Exception as outer_exc:  # pragma: no cover
         # Defensive catch-all; inner handlers should wrap all non-Warning
         # exceptions in RPCError before reaching here.
-        logger.exception('Unexpected Error calling an RPC method')
+        logger.error('Unexpected Error calling an RPC method: %s', type(outer_exc).__name__)
         return None, rpc_error(_get_error_message(outer_exc))
 
 

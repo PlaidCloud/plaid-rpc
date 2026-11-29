@@ -14,7 +14,6 @@ import yaml
 
 from plaidcloud.rpc.config import PlaidConfig, PlaidXLConfig
 from plaidcloud.rpc.connection.jsonrpc import SimpleRPC
-from plaidcloud.rpc.remote import listener
 
 __author__ = 'Charlie Laymon'
 __maintainer__ = 'Charlie Laymon <charlie.laymon@tartansolutions.com>'
@@ -34,14 +33,14 @@ class Connect(PlaidConfig, SimpleRPC):
         [{'SELECT 1': 1}]
     """
 
-    def __init__(self, config_path=None, callable_listener=listener, auto_initialize=True,
+    def __init__(self, config_path=None, callable_listener=None, auto_initialize=True,
                  check_allow_transmit=lambda: True, *, rpc_uri='', auth_token='',
                  token_provider=None, workspace_uuid='', project_id='', verify_ssl=None):
         """Sets up initial data
 
         Args:
             config_path (str, optional): path to config file. Defaults to None
-            callable_listener (object): A python module containing a method called get_auth_code, which
+            callable_listener (object): Required for the interactive auth-code flow; a python module containing a method called get_auth_code, which
                 returns an auth code after receiving a response from PlaidCloud. This will
                 be run in a separate thread.
             auto_initialize (bool): If True, initialize will automatically be called. If False,
@@ -74,8 +73,10 @@ class Connect(PlaidConfig, SimpleRPC):
         Requires a live HTTP listener + browser redirect; exercised only
         via integration tests against a real PlaidCloud instance.
         """
-        # Step 0: Set up a listener to await the redirect from PlaidCloud after step 1
-        # TODO set up a listener here. Probably use flask?
+        # Step 0: A listener to await the redirect from PlaidCloud after step 1. The library no longer ships one
+        # (the bundled one never worked and did not check the OAuth state), so the caller must supply it.
+        if self.callable_listener is None:
+            raise RuntimeError('The auth-code flow needs a callable_listener; pass one, an auth_token, or client_credentials.')
 
         # Step 1: Request an auth code from plaidcloud
         state = str(uuid.uuid4())
@@ -181,15 +182,13 @@ class PlaidXLConnect(SimpleRPC, PlaidXLConfig):
     """
 
     def __init__(self, *, rpc_uri: str, auth_token: str, workspace_id: str = '', project_id: str = '',
-                 verify_ssl: bool = False):
+                 verify_ssl: bool = True):
         PlaidXLConfig.__init__(self, rpc_uri=rpc_uri, auth_token=auth_token, workspace_id=workspace_id,
                                project_id=project_id)
-        # Defaults to False, unlike a Connect built from arguments. PlaidXL is a shipped desktop
-        # add-in whose connections have always run unverified, so this is an existing connection
-        # in the sense that matters — turning verification on here would change behaviour for
-        # installs already in the field. It is also the surface most exposed to a corporate
-        # TLS-inspecting proxy whose root CA is in the OS trust store and not in certifi's, and
-        # the slowest to roll back. Callers opt in with verify_ssl=True.
         # PlaidXL reaches a tenant over REST alone; it must never fall back to /json-rpc.
         SimpleRPC.__init__(self, self.auth_token, uri=self.rpc_uri, verify_ssl=verify_ssl, rest_only=True,
+                           # PlaidXL is the surface most exposed to a corporate TLS-inspecting proxy whose root CA is in
+                           # the OS trust store but not certifi's: verify this connection against the OS store, on its
+                           # own sessions only (never process-wide, which would break verify_ssl=False elsewhere).
+                           os_trust_store=True,
                            headers={'X-PlaidCloud-Client': f'plaidxl/{version("plaidcloud-rpc")}'})
