@@ -190,6 +190,11 @@ def setup_scaffolding(config_path='', file_location=''):
     set_runtime_options()
 
 
+def _verify_ssl_value(value):
+    """False only for false/0/no in any case (a bool or a string); anything else verifies."""
+    return str(value).strip().lower() not in ('false', '0', 'no')
+
+
 class PlaidConfig:
     _C = {}
     _working_user = os.path.expanduser('~')
@@ -249,18 +254,9 @@ class PlaidConfig:
                 may omit it; the project_id property still raises if something later needs one.
             verify_ssl (bool, optional): verify the RPC server's TLS certificate. An explicit value
                 always wins, over whichever source configured the rest. Left unset the default
-                depends on how the connection was configured, and deliberately so:
-
-                  * configuring from these arguments (passing rpc_uri) defaults to True — that
-                    API is new in 1.11.0, so no deployed caller can be relying on it being off;
-                  * the two pre-existing sources, __PLAID_VERIFY_SSL__ and the plaid.conf
-                    verify_ssl key, default to False.
-
-                The asymmetry exists because until sc-23168 verify_ssl never reached the
-                transport at all: every already-deployed connection has been running unverified,
-                and defaulting those to True would silently change their behaviour on upgrade,
-                breaking any endpoint presenting an internal or self-signed certificate. New
-                connections are secure by default; existing ones opt in deliberately.
+                defaults to True whichever source configured the connection (arguments,
+                __PLAID_VERIFY_SSL__ or the plaid.conf verify_ssl key). An environment that
+                must not verify has to say so explicitly.
 
         Raises:
             ValueError: if rpc_uri is given without a token or provider, or if workspace_uuid or
@@ -297,7 +293,7 @@ class PlaidConfig:
             # Absent means verify. An environment that must not verify has to say so —
             # every deployed one already does (JupyterHub sets it, and workflow-runner
             # propagates it into each UDF's environment).
-            self.verify_ssl = os.environ.get('__PLAID_VERIFY_SSL__', 'False') == 'True'
+            self.verify_ssl = _verify_ssl_value(os.environ.get('__PLAID_VERIFY_SSL__', 'True'))
             self.is_local = False
             try:
                 self.hostname = urlparse(self.rpc_uri).netloc
@@ -381,10 +377,8 @@ class PlaidConfig:
             self._step_id = self.config.get('step_id', '')
             self.name = self.config.get('name')
             self.grant_type = self.config.get("grant_type", "code")
-            # Absent means do NOT verify. Every plaid.conf in existence predates verify_ssl
-            # reaching the transport, so those connections have always run unverified; making
-            # the key's absence mean "verify" would change their behaviour on upgrade.
-            self.verify_ssl = bool(self.config.get('verify_ssl', False))
+            # Absent means verify; a plaid.conf that must not verify says `verify_ssl: false`.
+            self.verify_ssl = _verify_ssl_value(self.config.get('verify_ssl', True))
 
             # No need for an auth code if we already have a token.
             self.auth_code = self.config.get('auth_code') if not self.auth_token else None

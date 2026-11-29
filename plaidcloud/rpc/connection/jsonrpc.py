@@ -1,6 +1,7 @@
 import contextlib
 import os
 import socket
+import ssl
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -21,12 +22,11 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.util.retry import Retry
 
 from plaidcloud.rpc.connection.rest_routes import REST_ROUTES, RouteMissing, error_body, rest_error, rest_request, route_missing
+from plaidcloud.rpc.file_helpers import private_download_folder
 from plaidcloud.rpc.orjson import unsupported_object_json_encoder
 from plaidcloud.rpc.remote.rpc_common import WARNING_CODE, RPCError, next_call_id
 from plaidcloud.rpc.remote.rpc_tools import PlainRPCCommon
 from plaidcloud.rpc.telemetry import inject_trace_context
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 __author__ = 'Paul Morel'
 __credits__ = ['Paul Morel', 'Adams Tower']
@@ -50,20 +50,11 @@ REST_DOWNLOAD_MAX_429_WAIT = 120
 # handshake. Its reads stay unbounded: download_csv sends its response headers only once its query has run.
 DOWNLOAD_CONNECT_TIMEOUT = 30
 
-download_folder = os.path.join(tempfile.gettempdir(), "plaid/download")
-
-
-def _ensure_download_folder() -> None:
-    # exist_ok: concurrent workers importing this module race to create the folder
-    os.makedirs(download_folder, exist_ok=True)
-
-
-_ensure_download_folder()
-
-
 _rpc_context = threading.local()
 _shared_session = None
 _shared_rest_session = None
+_shared_context_sessions = {}
+_shared_context_lock = threading.Lock()
 
 # urllib3 keeps a fixed-size connection pool per host; once it's full, extra
 # concurrent requests open a connection that urllib3 then *discards* on return
@@ -87,7 +78,7 @@ def _pool_maxsize():
         return DEFAULT_POOL_MAXSIZE
 
 
-def _get_shared_session(rest=False):
+def _get_shared_session(rest=False, ssl_context=None):
     """Lazily build a module-level requests.Session for standard (non-streaming, non-fire-and-forget)
     RPC and REST calls. Reusing one session amortises TCP+TLS handshakes across calls.
 
@@ -99,21 +90,33 @@ def _get_shared_session(rest=False):
     discards the surplus connection on return, which defeats the shared-session win.
     """
     global _shared_session, _shared_rest_session
+    if ssl_context is not None:
+        key = (rest, id(ssl_context))
+        with _shared_context_lock:
+            if key not in _shared_context_sessions:
+                _shared_context_sessions[key] = _build_shared_session(rest, ssl_context)
+            return _shared_context_sessions[key]
     if (_shared_rest_session if rest else _shared_session) is None:
-        pool_size = _pool_maxsize()
-        session = requests.Session()
-        adapter = HTTPAdapter(
-            max_retries=RPCRetry(**REST_RETRY) if rest else RPCRetry(),
-            pool_connections=pool_size,
-            pool_maxsize=pool_size,
-        )
-        session.mount('http://', adapter)
-        session.mount('https://', adapter)
+        session = _build_shared_session(rest)
         if rest:
             _shared_rest_session = session
         else:
             _shared_session = session
     return _shared_rest_session if rest else _shared_session
+
+
+def _build_shared_session(rest, ssl_context=None):
+    pool_size = _pool_maxsize()
+    session = requests.Session()
+    adapter = _ContextAdapter(
+        ssl_context,
+        max_retries=RPCRetry(**REST_RETRY) if rest else RPCRetry(),
+        pool_connections=pool_size,
+        pool_maxsize=pool_size,
+    )
+    session.mount('http://', adapter)
+    session.mount('https://', adapter)
+    return session
 
 
 class DownloadCancel:
@@ -162,7 +165,41 @@ def cancellable_downloads(cancel: DownloadCancel) -> Iterator[None]:
         _rpc_context.download_cancel = None
 
 
-class _CancellableAdapter(HTTPAdapter):
+_os_trust_context = None
+
+
+def os_trust_context() -> ssl.SSLContext:
+    """A TLS context that verifies against the OS trust store (corporate proxy CAs included).
+
+    Handed to individual sessions, never injected process-wide: injecting would replace ssl.SSLContext for every
+    later connection and defeat verify=False elsewhere in the process.
+    """
+    global _os_trust_context
+    if _os_trust_context is None:
+        import truststore
+        _os_trust_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    return _os_trust_context
+
+
+class _ContextAdapter(HTTPAdapter):
+    """An HTTPAdapter whose connections use `ssl_context`, when given."""
+
+    def __init__(self, ssl_context: ssl.SSLContext | None = None, **kwargs: Any) -> None:
+        self._ssl_context = ssl_context  # before super().__init__, which builds the pool manager
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        if self._ssl_context is not None:
+            kwargs['ssl_context'] = self._ssl_context
+        super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args: Any, **kwargs: Any) -> PoolManager:
+        if self._ssl_context is not None:
+            kwargs['ssl_context'] = self._ssl_context
+        return super().proxy_manager_for(*args, **kwargs)
+
+
+class _CancellableAdapter(_ContextAdapter):
     """Records each connection's socket with a DownloadCancel as it connects."""
 
     def __init__(self, cancel: DownloadCancel, **kwargs: Any) -> None:
@@ -198,7 +235,8 @@ class _CancellableAdapter(HTTPAdapter):
 
 @contextlib.contextmanager
 def _get_session(*, shared: bool = False, futures: bool = False, retry_obj: Retry | int = 0,
-                 cancel: DownloadCancel | None = None, rest: bool = False) -> Iterator[requests.Session]:
+                 cancel: DownloadCancel | None = None, rest: bool = False,
+                 ssl_context: ssl.SSLContext | None = None) -> Iterator[requests.Session]:
     """Yield a requests Session configured for an RPC call.
 
     - shared=True: yield the lazily-built module-level Session. `futures` and `retry_obj`
@@ -207,16 +245,18 @@ def _get_session(*, shared: bool = False, futures: bool = False, retry_obj: Retr
     - futures=True: yield a fresh FuturesSession with `retry_obj` on its adapter.
     - default: yield a fresh requests.Session with `retry_obj` on its adapter.
     - cancel: a DownloadCancel whose cancel() shuts down this session's connections.
+    - ssl_context: the TLS context for this session's connections, instead of the default.
     - rest=True (with shared): the shared session for REST calls, which retries a 5xx only for a GET.
 
     Fresh sessions are closed on context exit.
     """
     if shared:
-        yield _get_shared_session(rest=rest)
+        yield _get_shared_session(rest=rest, ssl_context=ssl_context)
         return
     session = FuturesSession() if futures else requests.Session()
     try:
-        adapter = _CancellableAdapter(cancel, max_retries=retry_obj) if cancel else HTTPAdapter(max_retries=retry_obj)
+        adapter = (_CancellableAdapter(cancel, ssl_context=ssl_context, max_retries=retry_obj) if cancel
+                   else _ContextAdapter(ssl_context, max_retries=retry_obj))
         session.mount('http://', adapter)
         session.mount('https://', adapter)
         yield session
@@ -227,7 +267,7 @@ def _get_session(*, shared: bool = False, futures: bool = False, retry_obj: Retr
 def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: bool | None = None,
                   json_data: dict | None = None, proxies: dict | None = None, fire_and_forget: bool = False,
                   check_allow_transmit: Callable[[], bool] | None = None, retry: bool = True,
-                  headers: dict | None = None) -> dict | str | None:
+                  headers: dict | None = None, ssl_context: ssl.SSLContext | None = None) -> dict | str | None:
     """
     Sends a json_rpc request over http.
 
@@ -268,10 +308,12 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
         json_data = assoc(json_data, 'id', next_call_id())
 
     payload = json.dumps(json_data, default=unsupported_object_json_encoder, option=json.OPT_NAIVE_UTC | json.OPT_NON_STR_KEYS)
+    tls = {} if ssl_context is None else {'ssl_context': ssl_context}
 
     if streamable():
         with (
-            _get_session(retry_obj=0, cancel=getattr(_rpc_context, 'download_cancel', None)) as session,
+            _get_session(retry_obj=0, cancel=getattr(_rpc_context, 'download_cancel', None),
+                         **tls) as session,
             session.post(uri, headers=headers, data=payload, verify=verify_ssl, proxies=proxies, allow_redirects=False,
                          stream=True, timeout=(DOWNLOAD_CONNECT_TIMEOUT, None)) as response,
         ):
@@ -281,7 +323,7 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
             return _download_to_a_temp_file(response)
     elif fire_and_forget:
         retry_obj = RPCRetry(check_allow_transmit=check_allow_transmit) if retry else 0
-        with _get_session(futures=True, retry_obj=retry_obj) as session:
+        with _get_session(futures=True, retry_obj=retry_obj, **tls) as session:
             r_future = session.post(uri, headers=headers, data=payload, verify=verify_ssl, proxies=proxies,
                                     allow_redirects=False)
 
@@ -297,7 +339,7 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
             r_future.add_done_callback(on_request_complete)
     elif not retry:
         # Caller wants no retries. Fresh session keeps the shared session's retry config from leaking in.
-        with _get_session(retry_obj=0) as session:
+        with _get_session(retry_obj=0, **tls) as session:
             try:
                 response = session.post(uri, headers=headers, data=payload, verify=verify_ssl,
                                         proxies=proxies, allow_redirects=False)
@@ -307,7 +349,7 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
                 print(f'Exception for method {json_data.get("method")}')
                 raise
     else:
-        with _get_session(shared=True) as session:
+        with _get_session(shared=True, **tls) as session:
             _rpc_context.check_allow_transmit = check_allow_transmit
             try:
                 response = session.post(uri, headers=headers, data=payload, verify=verify_ssl,
@@ -322,11 +364,11 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
 
 
 def _download_to_a_temp_file(response: requests.Response) -> str:
-    """Writes a streamed download's body to a new file in `download_folder` a chunk at a time, returning its path.
+    """Writes a streamed download's body to a new file in the private download folder a chunk at a time, returning its path.
 
     A failure part way, a DownloadCancel's or a body cut off short of its Content-Length included, removes the file.
     """
-    handle, file_name = tempfile.mkstemp(dir=download_folder, prefix='download_', suffix='.tmp')
+    handle, file_name = tempfile.mkstemp(dir=private_download_folder(), prefix='download_', suffix='.tmp')
     try:
         with os.fdopen(handle, 'wb') as file:
             file.writelines(response.iter_content(chunk_size=REST_DOWNLOAD_CHUNK_BYTES))
@@ -341,7 +383,8 @@ def _download_to_a_temp_file(response: requests.Response) -> str:
 def http_rest(token: str | Callable[[], str] | None, uri: str, http_method: str, path: str, verify_ssl: bool | None = None,
               params: dict | None = None, body: Any = None, proxies: dict | None = None,
               check_allow_transmit: Callable[[], bool] | None = None, retry: bool = True, headers: dict | None = None,
-              to_file: str | os.PathLike[str] | None = None, stream_download: bool = False) -> Any:
+              to_file: str | os.PathLike[str] | None = None, stream_download: bool = False,
+              ssl_context: ssl.SSLContext | None = None) -> Any:
     """
     Sends a request to the PlaidCloud REST API on the host that serves `uri`.
 
@@ -365,7 +408,7 @@ def http_rest(token: str | Callable[[], str] | None, uri: str, http_method: str,
         to_file (str or path-like, optional): a path to write the response's body to as it arrives, rather
             than decode it, for a download too large to hold in memory. The body replaces whatever is at
             the path only once all of it has arrived, so a download that fails leaves that as it was.
-        stream_download (bool, optional): write the body to a new file in `download_folder` and return its
+        stream_download (bool, optional): write the body to a new file in the private download folder and return its
             path, as /json-rpc did for a streamed download (`to_file` is not used):
             a DownloadCancel from `cancellable_downloads` ends it, its connect is bounded by
             DOWNLOAD_CONNECT_TIMEOUT and its reads are not, and nothing is retried once the body starts. A 429
@@ -387,6 +430,8 @@ def http_rest(token: str | Callable[[], str] | None, uri: str, http_method: str,
 
     cancel = getattr(_rpc_context, 'download_cancel', None)
     sessions = {'cancel': cancel, 'shared': False} if stream_download else {'shared': retry}
+    if ssl_context is not None:
+        sessions['ssl_context'] = ssl_context
     with _get_session(rest=True, **sessions) as session:
         _rpc_context.check_allow_transmit = check_allow_transmit
         waited = 0
@@ -514,6 +559,11 @@ class RPCRetry(Retry):
         return True
 
     def increment(self, *args: Any, **kwargs: Any) -> Retry:
+        error = kwargs.get('error')
+        if isinstance(error, urllib3.exceptions.SSLError) and isinstance(
+                error.__cause__ or (error.args[0] if error.args else None), ssl.SSLCertVerificationError):
+            # A certificate that failed verification will fail the same way again: report it now.
+            raise error
         if self.history:
             print(f'Hit Retry, Request History Looks Like: {self.history}')
         if not self.allow_transmit:
@@ -544,10 +594,12 @@ class SimpleRPC(PlainRPCCommon):
     def __init__(self, token: str | Callable[[], str], uri: str | None = None, verify_ssl: bool | None = None,
                  workspace: str | None = None, proxies: dict | None = None,
                  check_allow_transmit: Callable[[], bool] | None = None, retry: bool = True,
-                 headers: dict | None = None, rest_only: bool = False) -> None:
-        verify_ssl = bool(verify_ssl)
+                 headers: dict | None = None, rest_only: bool = False, os_trust_store: bool = False) -> None:
+        verify_ssl = True if verify_ssl is None else bool(verify_ssl)
         self.__rpc_uri = uri
         self.__verify_ssl = verify_ssl
+        # Verify against the OS trust store on this connection's sessions only; moot when not verifying.
+        self.__os_trust_store = os_trust_store and verify_ssl
         self.__auth_token = token
 
         def call_rpc(method_path: str, params: dict, fire_and_forget: bool = False) -> Any:
@@ -586,6 +638,7 @@ class SimpleRPC(PlainRPCCommon):
                     check_allow_transmit=check_allow_transmit,
                     retry=retry,
                     headers=headers,
+                    **({'ssl_context': os_trust_context()} if self.__os_trust_store else {}),
                 )
             except requests.HTTPError as error:
                 if error.response is not None and error.response.status_code in (404, 405):
@@ -629,6 +682,7 @@ class SimpleRPC(PlainRPCCommon):
                 token, uri, http_method, path, verify_ssl,
                 params=params, body=body, proxies=proxies, check_allow_transmit=check_allow_transmit,
                 retry=retry, headers=headers, to_file=to_file, stream_download=stream_download,
+                **({'ssl_context': os_trust_context()} if self.__os_trust_store else {}),
             )
 
         self.call_rest = call_rest

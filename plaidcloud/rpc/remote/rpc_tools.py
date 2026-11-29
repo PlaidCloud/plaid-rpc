@@ -6,6 +6,7 @@ import os
 import types
 import tempfile
 
+from plaidcloud.rpc.file_helpers import private_download_folder
 from plaidcloud.rpc.remote.json_rpc_server import get_callable_object, BASE_MODULE_PATH
 from plaidcloud.rpc.remote.rpc_common import next_call_id
 
@@ -45,10 +46,8 @@ def direct_rpc(auth_id, method, params, logger=None, call_id=None):
         else:
             result = callable_object(auth_id=auth_id, **params)
         if isinstance(result, types.GeneratorType):
-            download_folder = os.path.join(tempfile.gettempdir(), "plaid/download")
-            handle, file_name = tempfile.mkstemp(dir=download_folder, prefix="download_", suffix=".tmp")
-            os.close(handle)  # Can't control the access mode, so close this one and open another.
-            with open(file_name, 'wb', buffering=1) as tmp_file:
+            handle, file_name = tempfile.mkstemp(dir=private_download_folder(), prefix="download_", suffix=".tmp")
+            with os.fdopen(handle, 'wb', buffering=1) as tmp_file:
                 for chunk in result:
                     tmp_file.write(chunk)
             return file_name
@@ -75,10 +74,8 @@ async def direct_rpc_async(auth_id, method, params, logger=None, call_id=None):
         else:
             result = callable_object(auth_id=auth_id, **params)
         if isinstance(result, types.GeneratorType):
-            download_folder = os.path.join(tempfile.gettempdir(), "plaid/download")
-            handle, file_name = tempfile.mkstemp(dir=download_folder, prefix="download_", suffix=".tmp")
-            os.close(handle)  # Can't control the access mode, so close this one and open another.
-            with open(file_name, 'wb', buffering=1) as tmp_file:
+            handle, file_name = tempfile.mkstemp(dir=private_download_folder(), prefix="download_", suffix=".tmp")
+            with os.fdopen(handle, 'wb', buffering=1) as tmp_file:
                 for chunk in result:
                     tmp_file.write(chunk)
             return file_name

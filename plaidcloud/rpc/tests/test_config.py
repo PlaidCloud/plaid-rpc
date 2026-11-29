@@ -312,6 +312,21 @@ class TestPlaidConfigEnvironment:
         assert cfg.verify_ssl is False
 
 
+    @pytest.mark.parametrize('value, expected', [
+        ('False', False), ('false', False), ('FALSE', False), ('0', False), ('no', False), (' No ', False),
+        ('True', True), ('true', True), ('1', True), ('yes', True), ('garbage', True), ('', True),
+    ])
+    def test_verify_ssl_env_parsing(self, monkeypatch, value, expected):
+        monkeypatch.setenv('__PLAID_RPC_URI__', 'https://rpc.example.com')
+        monkeypatch.setenv('__PLAID_RPC_AUTH_TOKEN__', 'tok')
+        monkeypatch.setenv('__PLAID_PROJECT_ID__', 'pid')
+        monkeypatch.setenv('__PLAID_WORKSPACE_UUID__', 'wsid')
+        monkeypatch.setenv('__PLAID_WORKFLOW_ID__', 'wfid')
+        monkeypatch.setenv('__PLAID_STEP_ID__', 'sid')
+        monkeypatch.setenv('__PLAID_VERIFY_SSL__', value)
+        assert PlaidConfig(config_path=None).verify_ssl is expected
+
+
 class TestRelaxedEnvironmentGate:
     """sc-23202: the environment gate requires only __PLAID_RPC_URI__ and a token
     (__PLAID_RPC_AUTH_TOKEN__ or a token_provider), both non-empty. The other four
@@ -366,13 +381,7 @@ class TestRelaxedEnvironmentGate:
 
 
 class TestVerifySslResolution:
-    """verify_ssl's default depends on how the connection was configured (sc-23168).
-
-    Configuring from arguments — an API new in 1.11.0 with no deployed callers — defaults to
-    verifying. The two pre-existing sources, __PLAID_VERIFY_SSL__ and the plaid.conf key,
-    default to NOT verifying, because every connection configured that way predates verify_ssl
-    reaching the transport and has always run unverified. Flipping those on upgrade would break
-    any endpoint presenting an internal or self-signed certificate."""
+    """verify_ssl defaults to True from every configuration source; an explicit False is honored."""
 
     ENV = {
         '__PLAID_RPC_URI__': 'https://rpc.example.com',
@@ -388,10 +397,9 @@ class TestVerifySslResolution:
             monkeypatch.setenv(key, value)
         monkeypatch.delenv('__PLAID_VERIFY_SSL__', raising=False)
 
-    def test_environment_without_the_variable_does_not_verify(self, monkeypatch):
-        """An existing deployment: it has been running unverified and must keep doing so."""
+    def test_environment_without_the_variable_verifies(self, monkeypatch):
         self._set_env(monkeypatch)
-        assert PlaidConfig(config_path=None).verify_ssl is False
+        assert PlaidConfig(config_path=None).verify_ssl is True
 
     def test_environment_variable_true_opts_in(self, monkeypatch):
         self._set_env(monkeypatch)
@@ -419,10 +427,21 @@ class TestVerifySslResolution:
                           auth_token='tok', verify_ssl=False)
         assert cfg.verify_ssl is False
 
-    def test_plaid_conf_without_the_key_does_not_verify(self):
-        """Every plaid.conf in existence predates this key."""
+    def test_plaid_conf_without_the_key_verifies(self):
         cfg = PlaidConfig(config_path='plaidcloud/rpc/tests/.plaid/plaid.conf')
-        assert cfg.verify_ssl is False
+        assert cfg.verify_ssl is True
+
+    @pytest.mark.parametrize('written, expected', [
+        ('false', False), ('"false"', False), ('"False"', False), ('"no"', False), ('"0"', False),
+        ('true', True), ('"true"', True), ('"garbage"', True),
+    ])
+    def test_plaid_conf_key_is_parsed_like_the_env_var(self, tmp_path, written, expected):
+        conf = tmp_path / 'plaid.conf'
+        conf.write_text(
+            'user_id: 1\nclient_id: c\nclient_secret: s\nhostname: h\nrealm: r\nworkspace_uuid: ws\n'
+            f'verify_ssl: {written}\n'
+        )
+        assert PlaidConfig(config_path=str(conf)).verify_ssl is expected
 
     def test_plaid_conf_key_opts_out(self, tmp_path):
         conf = tmp_path / 'plaid.conf'

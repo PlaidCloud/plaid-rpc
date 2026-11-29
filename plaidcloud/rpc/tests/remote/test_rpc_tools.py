@@ -3,10 +3,12 @@
 
 import asyncio
 import os
+import stat
 from unittest import mock
 
 import pytest
 
+from plaidcloud.rpc.file_helpers import private_download_folder
 from plaidcloud.rpc.remote.rpc_tools import (
     _create_rpc_args,
     get_auth_id,
@@ -257,11 +259,6 @@ class TestDirectRpcGenerator:
             yield b'chunk2'
         gen.rpc_method = True
 
-        # Ensure the temp download folder exists
-        import tempfile as tf
-        download_folder = os.path.join(tf.gettempdir(), "plaid/download")
-        os.makedirs(download_folder, exist_ok=True)
-
         with mock.patch(
             'plaidcloud.rpc.remote.rpc_tools.get_callable_object',
             return_value=(gen, None, None, False, False),
@@ -276,6 +273,9 @@ class TestDirectRpcGenerator:
         with open(result, 'rb') as fp:
             content = fp.read()
         assert content == b'chunk1chunk2'
+        assert os.path.dirname(result) == private_download_folder()
+        assert stat.S_IMODE(os.stat(result).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(os.path.dirname(result)).st_mode) == 0o700
         os.remove(result)
 
 
@@ -302,10 +302,6 @@ class TestDirectRpcAsyncExtra:
             yield b'async-chunk'
         gen.rpc_method = True
 
-        import tempfile as tf
-        download_folder = os.path.join(tf.gettempdir(), "plaid/download")
-        os.makedirs(download_folder, exist_ok=True)
-
         with mock.patch(
             'plaidcloud.rpc.remote.rpc_tools.get_callable_object',
             return_value=(gen, None, None, False, False),
@@ -316,6 +312,8 @@ class TestDirectRpcAsyncExtra:
                 {},
             ))
         assert isinstance(result, str)
+        assert os.path.dirname(result) == private_download_folder()
+        assert stat.S_IMODE(os.stat(os.path.dirname(result)).st_mode) == 0o700
         os.remove(result)
 
     def test_logger_records_start_finish(self):

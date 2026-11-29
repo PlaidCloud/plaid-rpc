@@ -16,6 +16,25 @@ class TestApplyVariables:
 
     def test_a_format_spec_applies_to_the_value(self):
         assert apply_variables('{n:03d}', {'n': 7}) == '007'
+        assert apply_variables('{n:,.0f}', {'n': 1234567}) == '1,234,567'
+
+    def test_a_zero_padded_entity_spec_is_kept(self):
+        assert apply_variables("in_(['{entity}', '{entity:0>4}'])", {'entity': '1'}) == "in_(['1', '0001'])"
+
+    @pytest.mark.parametrize('message', [
+        '{p:>300000000}',        # unbounded padding allocation
+        '{p:>99999}',
+        '{p:.1000f}',
+        '{p.__class__}',
+        '{p[0]}',
+        '{p!r}',
+        '{:>5}'.replace('{:', '{p!s:'),
+        '{p:{p}}',
+    ])
+    @pytest.mark.parametrize('strict', [True, False])
+    def test_dangerous_fields_are_rejected(self, message, strict):
+        with pytest.raises(VariableSubstitutionError):
+            apply_variables(message, {'p': 'x'}, strict=strict)
 
     def test_no_message_is_none(self):
         assert apply_variables(None, {'a': 'x'}) is None

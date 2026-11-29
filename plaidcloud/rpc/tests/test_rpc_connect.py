@@ -25,12 +25,52 @@ class TestPlaidXLConnect:
         assert rpc.workspace_uuid == 'ws1'
         assert rpc.project_id == 'p1'
 
-    def test_does_not_verify_by_default(self):
-        """PlaidXL is a shipped desktop add-in whose installs in the field have always run
-        unverified, so it keeps that default rather than following the direct-arguments path."""
+    def test_verifies_by_default(self):
         rpc = PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t')
         # SimpleRPC precedes PlaidXLConfig in the MRO, so this property is the transport's value.
+        assert rpc.verify_ssl is True
+
+    def test_explicit_false_is_honored(self):
+        rpc = PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t', verify_ssl=False)
         assert rpc.verify_ssl is False
+
+    def test_the_connection_verifies_against_the_os_trust_store_on_its_own_sessions(self):
+        import truststore
+        rpc = PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t')
+        with mock.patch.object(jsonrpc, 'http_rest', return_value={}) as http_rest:
+            rpc.call_rest('GET', 'x')
+        assert isinstance(http_rest.call_args.kwargs['ssl_context'], truststore.SSLContext)
+
+        with jsonrpc._get_session(shared=True, rest=True, ssl_context=jsonrpc.os_trust_context()) as session:
+            adapter = session.get_adapter('https://example.com')
+        assert isinstance(adapter.poolmanager.connection_pool_kw['ssl_context'], truststore.SSLContext)
+
+    def test_the_adapter_hands_its_context_to_proxy_managers_too(self):
+        import truststore
+        ctx = jsonrpc.os_trust_context()
+        adapter = jsonrpc._ContextAdapter(ctx)
+        manager = adapter.proxy_manager_for('http://proxy.example.com:3128')
+        assert isinstance(manager.connection_pool_kw['ssl_context'], truststore.SSLContext)
+
+    def test_constructing_it_leaves_the_process_ssl_untouched(self):
+        import ssl
+        before = ssl.SSLContext
+        PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t')
+        assert ssl.SSLContext is before
+        assert ssl.SSLContext.__module__ == 'ssl'
+
+    def test_not_verifying_sends_no_os_trust_context(self):
+        rpc = PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t', verify_ssl=False)
+        with mock.patch.object(jsonrpc, 'http_rest', return_value={}) as http_rest:
+            rpc.call_rest('GET', 'x')
+        assert 'ssl_context' not in http_rest.call_args.kwargs
+
+    def test_importing_the_library_does_not_inject_the_os_trust_store(self):
+        import subprocess
+        import sys
+        code = ('import sys, plaidcloud.rpc.rpc_connect, plaidcloud.rpc.connection.jsonrpc; '
+                'sys.exit(1 if "truststore" in sys.modules else 0)')
+        assert subprocess.run([sys.executable, '-c', code], check=False).returncode == 0
 
     def test_verify_ssl_can_be_turned_on(self):
         rpc = PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t', verify_ssl=True)
