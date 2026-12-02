@@ -193,6 +193,11 @@ class TestApplyVariables:
         with pytest.raises(TypeError):  # 2**40 leaves would never finish; the walk must be bounded first
             apply_variables('{p:>3}', {'p': shared})
 
+    def test_an_escaped_empty_pair_stays_literal_while_a_bare_one_is_dropped(self):
+        assert apply_variables('a{{}}b') == 'a{}b'
+        assert apply_variables('x{}y{a}', {'a': 1}) == 'xy1'
+        assert apply_variables('') == ''
+
     def test_a_timedelta_is_substituted(self):
         assert apply_variables('{a}', {'a': datetime.timedelta(days=1, hours=2)}) == '1 day, 2:00:00'
 
