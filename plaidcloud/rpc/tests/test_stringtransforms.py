@@ -1,5 +1,6 @@
 import datetime
 import decimal
+import sys
 import uuid
 from unittest import mock
 
@@ -177,6 +178,13 @@ class TestApplyVariables:
             with pytest.raises(VariableSubstitutionError):
                 apply_variables('{p}', {'p': value})
         assert calls == []
+
+    def test_a_container_nested_past_the_recursion_limit_is_refused(self):
+        deep = []
+        for _ in range(sys.getrecursionlimit() + 10):
+            deep = [deep]
+        with pytest.raises(VariableSubstitutionError):
+            apply_variables('{p}', {'p': deep})
 
     def test_shared_sub_containers_are_walked_once(self):
         shared = []
