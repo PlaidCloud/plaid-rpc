@@ -131,16 +131,18 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
     if message is None:
         return None
 
-    # No position tokens allowed
-    message = message.replace('{}', '')
-
     if not message:
         return message
 
     try:
-        fields = [col for col in string.Formatter().parse(message) if col[1] is not None]
+        parsed = list(string.Formatter().parse(message))
     except ValueError as e:
         raise VariableSubstitutionError(f'Error trying to apply variables to string {message}: {e!s}') from e
+    # A bare {} (no name, spec or conversion) is a position token: it is dropped, never substituted. Matching the
+    # parsed field rather than the text keeps an escaped {{}} (a literal "{}") intact.
+    parsed = [(literal, None if (name, spec, conversion) == ('', '', None) else name, spec, conversion)
+              for literal, name, spec, conversion in parsed]
+    fields = [col for col in parsed if col[1] is not None]
 
     # A width or precision of 4+ digits ({p:>300000000}) can allocate unbounded memory, and a conversion or
     # attribute/index lookup ({p.__class__}, {p[0]}) can reach into the substituted objects. Ordinary specs
@@ -169,5 +171,5 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
 
     return ''.join(
         literal + ('' if name is None or name not in variables else format(variables[name], spec or ''))
-        for literal, name, spec, _ in string.Formatter().parse(message)
+        for literal, name, spec, _ in parsed
     )
