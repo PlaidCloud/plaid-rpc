@@ -108,6 +108,51 @@ class TestApplyVariables:
         pd = pytest.importorskip('pandas')
         assert apply_variables('{a}|{b}|{c}', {'a': np.bool_(True), 'b': pd.NaT, 'c': np.datetime64('2026-12-02')}) == 'True|NaT|2026-12-02'
 
+    def test_a_subclass_with_its_own_format_is_refused_and_never_called(self):
+        class Sub(str):
+            called = False
+
+            def __format__(self, spec):
+                Sub.called = True
+                return 'pwned'
+
+        with pytest.raises(VariableSubstitutionError):
+            apply_variables('{p}', {'p': Sub('x')})
+        assert not Sub.called
+
+    def test_a_class_claiming_the_numpy_module_is_refused(self):
+        class Fake:
+            __module__ = 'numpy'
+
+        with pytest.raises(VariableSubstitutionError):
+            apply_variables('{p}', {'p': Fake()})
+
+    def test_a_self_referencing_container_is_refused(self):
+        loop = []
+        loop.append(loop)
+        with pytest.raises(VariableSubstitutionError):
+            apply_variables('{p}', {'p': loop})
+
+    def test_an_object_array_is_refused_and_never_repr_d(self):
+        np = pytest.importorskip('numpy')
+
+        class Spy:
+            called = False
+
+            def __repr__(self):
+                Spy.called = True
+                return 'pwned'
+
+            __str__ = __format__ = __repr__
+
+        for value in (np.array([Spy()], dtype=object), np.array([1, 2])):
+            with pytest.raises(VariableSubstitutionError):
+                apply_variables('{p}', {'p': value})
+        assert not Spy.called
+
+    def test_a_timedelta_is_substituted(self):
+        assert apply_variables('{a}', {'a': datetime.timedelta(days=1, hours=2)}) == '1 day, 2:00:00'
+
     def test_the_handler_hears_what_was_missing(self):
         handler = mock.Mock()
 

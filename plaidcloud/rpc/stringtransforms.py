@@ -6,9 +6,11 @@ re-exports both functions from its own `stringtransforms`.
 """
 
 import datetime
-import numbers
+import decimal
+import fractions
 import re
 import string
+import sys
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -64,20 +66,33 @@ def replaceTags(value: str, data_record: dict[str, str]) -> str:
     return value
 
 
-_PLAIN_VALUE_TYPES = (str, numbers.Number, datetime.date, datetime.time, uuid.UUID, type(None))
+# Exact types only: a subclass can override __format__/__repr__.
+_PLAIN_VALUE_TYPES = frozenset((
+    str, int, float, bool, complex, decimal.Decimal, fractions.Fraction, datetime.date, datetime.datetime,
+    datetime.time, datetime.timedelta, uuid.UUID, type(None),
+))
 
 
 def _is_plain(value: Any) -> bool:
     """Stored variables may be JSON lists/dicts, so containers are plain when everything inside is.
 
-    numpy/pandas scalars (np.bool_, np.datetime64, pd.NaT, pd.NA ...) come from driver-table rows; they are
-    library types with a fixed __format__, so matching on the package name is safe and avoids importing either.
+    Driver-table rows carry numpy/pandas scalars (np.bool_, np.datetime64, pd.NaT, pd.NA ...). They are library
+    types with a fixed __format__; a value of those types can only exist if the package is already imported, so
+    checking sys.modules imports nothing and cannot be spoofed by a class that merely claims a module name.
+    Arrays, Series and object-dtype scalars are not scalars and stay refused.
     """
-    if isinstance(value, (list, tuple)):
+    kind = type(value)
+    if kind in _PLAIN_VALUE_TYPES:
+        return True
+    if kind in (list, tuple):
         return all(_is_plain(v) for v in value)
-    if isinstance(value, dict):
+    if kind is dict:
         return all(_is_plain(k) and _is_plain(v) for k, v in value.items())
-    return isinstance(value, _PLAIN_VALUE_TYPES) or type(value).__module__.split('.')[0] in ('numpy', 'pandas')
+    np = sys.modules.get('numpy')
+    if np is not None and isinstance(value, np.generic):
+        return not isinstance(value, np.object_)
+    pd = sys.modules.get('pandas')
+    return pd is not None and (isinstance(value, (pd.Timestamp, pd.Timedelta)) or value is pd.NaT or value is pd.NA)
 
 
 def apply_variables(message: str | None, variables: dict[str, Any] | None = None, strict: bool = True,
@@ -134,7 +149,11 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
     # Number covers int, float, Decimal, bool; UUID is what DB rows carry.
     for name in text_keys:
         value = variables.get(name)
-        if not _is_plain(value):
+        try:
+            plain = _is_plain(value)
+        except RecursionError:  # self-referencing or absurdly deep container
+            plain = False
+        if not plain:
             raise VariableSubstitutionError(f'Variable {name} has a {type(value).__name__} value; only plain values can be substituted.')
 
     # A missing variable (non-strict) is replaced with an empty string.
