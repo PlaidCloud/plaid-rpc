@@ -1,3 +1,6 @@
+import datetime
+import decimal
+import uuid
 from unittest import mock
 
 import pytest
@@ -54,6 +57,56 @@ class TestApplyVariables:
 
     def test_a_missing_variable_is_removed_when_not_strict(self):
         assert apply_variables('x{a}y{b}', {'b': 'B'}, strict=False) == 'xyB'
+
+    def test_a_missing_variable_with_a_format_spec_is_removed_when_not_strict(self):
+        assert apply_variables('x{a:>3}y', {}, strict=False) == 'xy'
+
+    def test_an_escaped_brace_survives_a_missing_variable_when_not_strict(self):
+        assert apply_variables('{{a}} {a}', {}, strict=False) == '{a} '
+
+    def test_a_variable_named_zero_is_substituted(self):
+        assert apply_variables('{0}', {'0': 'x'}) == 'x'
+
+    def test_plain_value_types_are_substituted(self):
+        when = datetime.date(2026, 12, 2)
+        key = uuid.UUID(int=1)
+        result = apply_variables('{a}|{b}|{c}|{d}|{e}|{f}|{g}', {
+            'a': decimal.Decimal('1.5'), 'b': True, 'c': None, 'd': when, 'e': datetime.datetime(2026, 12, 2, 3), 'f': datetime.time(4), 'g': key})
+        assert result == f'1.5|True|None|2026-12-02|2026-12-02 03:00:00|04:00:00|{key}'
+
+    def test_an_arbitrary_object_is_refused_and_never_formatted(self):
+        class Spy:
+            called = False
+
+            def __format__(self, spec):
+                Spy.called = True
+                return 'pwned'
+
+        with pytest.raises(VariableSubstitutionError, match='Spy'):
+            apply_variables('{p}', {'p': Spy()})
+        assert not Spy.called
+
+    def test_stored_json_containers_are_substituted(self):
+        assert apply_variables('{a}|{b}', {'a': [1, 'x'], 'b': {'k': None}}) == "[1, 'x']|{'k': None}"
+
+    def test_an_object_nested_in_a_container_is_refused_and_never_touched(self):
+        class Spy:
+            called = False
+
+            def __format__(self, spec):
+                Spy.called = True
+
+            __repr__ = __str__ = __format__
+
+        for value in ([Spy()], {'k': Spy()}, {Spy(): 1}):
+            with pytest.raises(VariableSubstitutionError):
+                apply_variables('{p}', {'p': value})
+        assert not Spy.called
+
+    def test_numpy_and_pandas_scalars_are_substituted(self):
+        np = pytest.importorskip('numpy')
+        pd = pytest.importorskip('pandas')
+        assert apply_variables('{a}|{b}|{c}', {'a': np.bool_(True), 'b': pd.NaT, 'c': np.datetime64('2026-12-02')}) == 'True|NaT|2026-12-02'
 
     def test_the_handler_hears_what_was_missing(self):
         handler = mock.Mock()

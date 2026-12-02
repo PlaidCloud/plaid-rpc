@@ -5,8 +5,11 @@ substitutes variables need not install pandas to do it; plaidcloud-utilities
 re-exports both functions from its own `stringtransforms`.
 """
 
+import datetime
+import numbers
 import re
 import string
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -61,6 +64,22 @@ def replaceTags(value: str, data_record: dict[str, str]) -> str:
     return value
 
 
+_PLAIN_VALUE_TYPES = (str, numbers.Number, datetime.date, datetime.time, uuid.UUID, type(None))
+
+
+def _is_plain(value: Any) -> bool:
+    """Stored variables may be JSON lists/dicts, so containers are plain when everything inside is.
+
+    numpy/pandas scalars (np.bool_, np.datetime64, pd.NaT, pd.NA ...) come from driver-table rows; they are
+    library types with a fixed __format__, so matching on the package name is safe and avoids importing either.
+    """
+    if isinstance(value, (list, tuple)):
+        return all(_is_plain(v) for v in value)
+    if isinstance(value, dict):
+        return all(_is_plain(k) and _is_plain(v) for k, v in value.items())
+    return isinstance(value, _PLAIN_VALUE_TYPES) or type(value).__module__.split('.')[0] in ('numpy', 'pandas')
+
+
 def apply_variables(message: str | None, variables: dict[str, Any] | None = None, strict: bool = True,
                     nonstrict_error_handler: Callable[[str], Any] | None = None) -> str | None:
     """
@@ -108,14 +127,18 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
         error_message = f'The following variables are invalid or undefined: {bad_string}.'
         if strict:
             raise VariableSubstitutionError(error_message)
-        else:
-            # Remove any .format tokens that are missing from the
-            # substitution dict
-            for key in bad_keys:
-                token = ''.join(('{', str(key), '}'))
-                message = message.replace(token, '')
+        if nonstrict_error_handler:
+            nonstrict_error_handler(error_message)
 
-            if nonstrict_error_handler:
-                nonstrict_error_handler(error_message)
+    # str.format would call an arbitrary object's __format__ and treats a variable named '0' as positional.
+    # Number covers int, float, Decimal, bool; UUID is what DB rows carry.
+    for name in text_keys:
+        value = variables.get(name)
+        if not _is_plain(value):
+            raise VariableSubstitutionError(f'Variable {name} has a {type(value).__name__} value; only plain values can be substituted.')
 
-    return message.format(**variables)
+    # A missing variable (non-strict) is replaced with an empty string.
+    return ''.join(
+        literal + ('' if name is None or name not in variables else format(variables[name], spec or ''))
+        for literal, name, spec, _ in string.Formatter().parse(message)
+    )
