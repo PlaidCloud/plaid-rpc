@@ -5,8 +5,13 @@ substitutes variables need not install pandas to do it; plaidcloud-utilities
 re-exports both functions from its own `stringtransforms`.
 """
 
+import datetime
+import decimal
+import fractions
 import re
 import string
+import sys
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -61,11 +66,57 @@ def replaceTags(value: str, data_record: dict[str, str]) -> str:
     return value
 
 
+# Exact types only: a subclass can override __format__/__repr__.
+_PLAIN_VALUE_TYPES = frozenset((
+    str, int, float, bool, complex, decimal.Decimal, fractions.Fraction, datetime.date, datetime.datetime,
+    datetime.time, datetime.timedelta, uuid.UUID, type(None),
+))
+
+
+def _is_plain(value: Any) -> bool:
+    """Stored variables may be JSON lists/dicts, so containers are plain when everything inside is.
+
+    Driver-table rows carry numpy/pandas scalars (np.bool_, np.datetime64, pd.NaT, pd.NA ...). Only the library's own
+    scalar types are accepted, matched exactly like the builtins: a subclass, an np.void (which can hold objects)
+    and an object scalar are refused. Looking the packages up in sys.modules imports nothing; a value of their
+    types can only exist once they are imported.
+    """
+    try:
+        return _plain(value, set(), set())
+    except RecursionError:  # absurdly deep container
+        return False
+
+
+def _plain(value: Any, checked: set[int], open_: set[int]) -> bool:
+    kind = type(value)
+    if kind in _PLAIN_VALUE_TYPES:
+        return True
+    if kind in (list, tuple, dict):
+        # checked bounds a walk over shared sub-containers; open_ refuses a container that contains itself.
+        if id(value) in checked:
+            return True
+        if id(value) in open_:
+            return False
+        open_.add(id(value))
+        items = [x for pair in value.items() for x in pair] if kind is dict else value
+        plain = all(_plain(v, checked, open_) for v in items)
+        open_.discard(id(value))
+        checked.add(id(value))
+        return plain
+    np = sys.modules.get('numpy')
+    if np is not None and issubclass(kind, np.generic):
+        return getattr(np, kind.__name__, None) is kind and kind not in (np.object_, np.void)
+    pd = sys.modules.get('pandas')
+    return pd is not None and kind in (pd.Timestamp, pd.Timedelta, type(pd.NaT), type(pd.NA))
+
+
 def apply_variables(message: str | None, variables: dict[str, Any] | None = None, strict: bool = True,
                     nonstrict_error_handler: Callable[[str], Any] | None = None) -> str | None:
     """
     Apply our variable substitution logic, used everywhere throughout analyze.
-    It basically works like str.format(), but it raises specific errors
+    It basically works like str.format(), but it raises specific errors. It formats each field itself rather than
+    calling str.format: that would call an arbitrary object's __format__, and it reads a variable named '0' as
+    positional. Only plain values (see _is_plain) can be substituted.
 
     Args:
         message (str): message with variables to be inserted.
@@ -108,14 +159,15 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
         error_message = f'The following variables are invalid or undefined: {bad_string}.'
         if strict:
             raise VariableSubstitutionError(error_message)
-        else:
-            # Remove any .format tokens that are missing from the
-            # substitution dict
-            for key in bad_keys:
-                token = ''.join(('{', str(key), '}'))
-                message = message.replace(token, '')
+        if nonstrict_error_handler:
+            nonstrict_error_handler(error_message)
 
-            if nonstrict_error_handler:
-                nonstrict_error_handler(error_message)
+    for name in text_keys:
+        value = variables.get(name)
+        if not _is_plain(value):
+            raise VariableSubstitutionError(f'Variable {name} has a {type(value).__name__} value; only plain values can be substituted.')
 
-    return message.format(**variables)
+    return ''.join(
+        literal + ('' if name is None or name not in variables else format(variables[name], spec or ''))
+        for literal, name, spec, _ in string.Formatter().parse(message)
+    )
