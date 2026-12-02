@@ -150,6 +150,41 @@ class TestApplyVariables:
                 apply_variables('{p}', {'p': value})
         assert not Spy.called
 
+    def test_numpy_and_pandas_subclasses_and_object_voids_are_refused_and_never_called(self):
+        np = pytest.importorskip('numpy')
+        pd = pytest.importorskip('pandas')
+        calls = []
+
+        class Spy:
+            def __repr__(self):
+                calls.append('repr')
+                return 'pwned'
+
+            __str__ = __format__ = __repr__
+
+        class F64(np.float64):
+            def __format__(self, spec):
+                calls.append('format')
+                return 'pwned'
+
+        class Td(pd.Timedelta):
+            def __format__(self, spec):
+                calls.append('format')
+                return 'pwned'
+
+        void = np.array([(Spy(),)], dtype=[('a', object)])[0]
+        for value in (F64(1.5), Td(days=1), void):
+            with pytest.raises(VariableSubstitutionError):
+                apply_variables('{p}', {'p': value})
+        assert calls == []
+
+    def test_shared_sub_containers_are_walked_once(self):
+        shared = []
+        for _ in range(40):
+            shared = [shared, shared]
+        with pytest.raises(TypeError):  # 2**40 leaves would never finish; the walk must be bounded first
+            apply_variables('{p:>3}', {'p': shared})
+
     def test_a_timedelta_is_substituted(self):
         assert apply_variables('{a}', {'a': datetime.timedelta(days=1, hours=2)}) == '1 day, 2:00:00'
 
