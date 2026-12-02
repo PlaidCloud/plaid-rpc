@@ -146,7 +146,6 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
             nonstrict_error_handler(error_message)
 
     # str.format would call an arbitrary object's __format__ and treats a variable named '0' as positional.
-    # Number covers int, float, Decimal, bool; UUID is what DB rows carry.
     for name in text_keys:
         value = variables.get(name)
         try:
