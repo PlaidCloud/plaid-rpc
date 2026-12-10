@@ -21,7 +21,7 @@ class Route(NamedTuple):
     verb: str
     path: str  # under /rest/v1
     adapt: Callable[[dict], dict | None] | None = None  # reshapes the params, or returns None to use /json-rpc
-    nulls: tuple = ()  # params whose None is sent as null, not dropped, where REST's default for them is not None
+    nulls: tuple = ()  # params whose None is sent as null, not dropped, where REST left without one defaults it to non-None
     absent_nulls: tuple = ()  # params sent as null when None or left out, where REST reads omission differently
     empty: tuple | None = None  # (list param, result): an empty list is answered without a request
     finish: Callable[[dict, Any], Any] | None = None  # (params, REST result) -> the result RPC returned
@@ -101,16 +101,17 @@ REST_ROUTES = {
     'analyze/agent/save_payload': Route('PUT', 'analyze/agent/payload'),
     'analyze/connection/connection_string': Route('GET', 'analyze/connection/connection-string'),
     'analyze/connection/environment_search_by_name': Route('GET', 'analyze/connection/environment-search-by-name'),
-    'analyze/connection/get_config': Route('POST', 'analyze/connection/config'),
+    'analyze/connection/get_config': Route('POST', 'analyze/connection/config', nulls=('environment_id',)),
     'analyze/dimension/dimension': Route('GET', 'analyze/dimension/dimension'),
     'analyze/dimension/dimensions': Route('GET', 'analyze/dimension/dimensions'),
     'analyze/dimension/get_all_aliases': Route('GET', 'analyze/dimension/all-aliases'),
     'analyze/dimension/get_alt_hierarchies': Route('GET', 'analyze/dimension/alt-hierarchies'),
-    'analyze/dimension/get_children_flattened': Route('POST', 'analyze/dimension/children-flattened'),
-    'analyze/dimension/get_hierarchy': Route('POST', 'analyze/dimension/hierarchy'),
-    'analyze/dimension/get_leaves': Route('POST', 'analyze/dimension/leaves'),
+    'analyze/dimension/get_children_flattened': Route('POST', 'analyze/dimension/children-flattened', nulls=('hierarchy',)),
+    'analyze/dimension/get_hierarchy': Route('POST', 'analyze/dimension/hierarchy', nulls=('node', 'hierarchy', 'leaf_only')),
+    'analyze/dimension/get_leaves': Route('POST', 'analyze/dimension/leaves', nulls=('hierarchy',)),
     'analyze/dimension/get_version': Route('POST', 'analyze/dimension/version'),
-    'analyze/dimension/hierarchy_table': Route('POST', 'analyze/dimension/hierarchy-table'),
+    'analyze/dimension/hierarchy_table': Route('POST', 'analyze/dimension/hierarchy-table', nulls=(
+        'hierarchy', 'inherit_properties', 'include_inherited_columns')),
     'analyze/dimension/is_dimension': Route('GET', 'analyze/dimension/is-dimension'),
     'analyze/dimension/lookup_by_name': Route('GET', 'analyze/dimension/lookup-by-name'),
     'analyze/onboarding/publish_sample': Route('POST', 'analyze/onboarding/publish-sample', recover=_publish_sample_status),

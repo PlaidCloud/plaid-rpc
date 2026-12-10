@@ -183,6 +183,11 @@ STEP = {'project_id': 'p', 'workflow_id': 'w', 'run_id': 'r', 'step_id': 's'}
 
 # A None json-rpc handed core as None, where REST's own default for the param is something else
 NONE_SENT_AS_NULL = [
+    ('analyze/connection/get_config', 'environment_id'),
+    ('analyze/dimension/get_children_flattened', 'hierarchy'),
+    *[('analyze/dimension/get_hierarchy', p) for p in ('node', 'hierarchy', 'leaf_only')],
+    ('analyze/dimension/get_leaves', 'hierarchy'),
+    *[('analyze/dimension/hierarchy_table', p) for p in ('hierarchy', 'inherit_properties', 'include_inherited_columns')],
     ('analyze/project/log', 'level'),
     ('analyze/query/download_csv', 'encoding'),
     ('analyze/query/upsert', 'recreate'),
@@ -216,6 +221,10 @@ NONE_SENT_AS_NULL = [
     ('analyze/workflow/stop', 'propagate'),
 ]
 NONE_SENT_AS_NULL_IDS = [f'{method_path}:{param}' for method_path, param in NONE_SENT_AS_NULL]
+
+
+def test_every_param_a_route_sends_as_null_is_listed_here():
+    assert sorted(NONE_SENT_AS_NULL) == sorted((m, p) for m, route in REST_ROUTES.items() for p in route.nulls)
 
 
 @pytest.mark.parametrize('method_path, param', NONE_SENT_AS_NULL, ids=NONE_SENT_AS_NULL_IDS)
@@ -341,6 +350,8 @@ def test_every_route_is_a_rest_path():
     for method_path, route in REST_ROUTES.items():
         assert route.verb in ('GET', 'POST', 'PUT', 'DELETE'), method_path
         assert not route.path.startswith('/'), method_path
+        # a query string cannot carry a null
+        assert route.verb in ('POST', 'PUT') or not (route.nulls or route.absent_nulls), method_path
 
 
 def test_references_of_a_list_of_one_answers_a_dict(transport):
