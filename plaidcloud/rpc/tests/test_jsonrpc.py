@@ -17,7 +17,6 @@ import trustme
 import urllib3
 
 from plaidcloud.rpc.connection import jsonrpc
-from plaidcloud.rpc.file_helpers import private_download_folder
 from plaidcloud.rpc.connection.jsonrpc import (
     STREAM_ENDPOINTS,
     DownloadCancel,
@@ -31,6 +30,7 @@ from plaidcloud.rpc.connection.jsonrpc import (
     http_json_rpc,
     http_rest,
 )
+from plaidcloud.rpc.file_helpers import private_download_folder
 from plaidcloud.rpc.remote.rpc_common import WARNING_CODE, RPCError
 
 
@@ -159,7 +159,6 @@ class TestGetSession:
     def test_fresh_session_default(self):
         with _get_session() as s:
             assert isinstance(s, requests.Session)
-            assert not isinstance(s, jsonrpc.FuturesSession)
             # Adapter mounted with default retry=0
             assert s.get_adapter('https://x').max_retries.total == 0
 
@@ -181,11 +180,6 @@ class TestGetSession:
             captured['close'] = s.close = mock.Mock(wraps=s.close)
             raise RuntimeError('boom')
         captured['close'].assert_called_once()
-
-    def test_futures_session(self):
-        from requests_futures.sessions import FuturesSession
-        with _get_session(futures=True) as s:
-            assert isinstance(s, FuturesSession)
 
     def test_shared_session_is_reused(self):
         with _get_session(shared=True) as s1:
@@ -455,69 +449,60 @@ class TestHttpJsonRpcSharedSession:
         assert getattr(_rpc_context, 'check_allow_transmit', None) is None
 
 
-class TestHttpJsonRpcFireAndForget:
+class TestSendWithoutWaiting:
+    """The fire-and-forget sender itself; SimpleRPC's and http_json_rpc's use of it is in test_rest_facade_http."""
 
-    def test_uses_futures_session(self):
-        session = mock.MagicMock()
-        r_future = mock.MagicMock()
-        session.post.return_value = r_future
-        captured = {}
+    @pytest.fixture(autouse=True)
+    def sender_of_its_own(self):
+        jsonrpc._fire_and_forget_sender = None
+        yield
+        if jsonrpc._fire_and_forget_sender is not None:
+            jsonrpc._fire_and_forget_sender.shutdown(wait=True)
+        jsonrpc._fire_and_forget_sender = None
 
-        @contextlib.contextmanager
-        def fake(*args, **kwargs):
-            captured.update(kwargs)
-            yield session
+    @staticmethod
+    def sent_what_was_queued():
+        jsonrpc._fire_and_forget_executor().submit(lambda: None).result(timeout=30)
 
-        with mock.patch.object(jsonrpc, '_get_session', fake):
-            http_json_rpc(
-                token='t', uri='https://example.com/rpc', verify_ssl=True,
-                json_data={'method': 'm', 'params': {}},
-                fire_and_forget=True, retry=False,
-            )
-        assert captured['futures'] is True
-        assert captured['retry_obj'] == 0
-        r_future.add_done_callback.assert_called_once()
+    def test_the_call_is_sent_on_the_one_sender_thread(self):
+        threads = []
+        for _ in range(3):
+            jsonrpc._send_without_waiting('m', lambda: threads.append(threading.current_thread()), None)
+        self.sent_what_was_queued()
+        assert len(set(threads)) == 1
+        assert threads[0] is not threading.current_thread()
+        assert threads[0].name.startswith('plaidcloud-rpc-fire-and-forget')
 
-    def test_retry_true_passes_rpc_retry_instance(self):
-        session = mock.MagicMock()
-        session.post.return_value = mock.MagicMock()
-        captured = {}
+    def test_a_failure_is_printed_and_swallowed(self, capsys):
+        def fail():
+            raise RPCError('refused', code=-1)
 
-        @contextlib.contextmanager
-        def fake(*args, **kwargs):
-            captured.update(kwargs)
-            yield session
+        jsonrpc._send_without_waiting('analyze/workflow/log', fail, None)
+        self.sent_what_was_queued()
+        assert capsys.readouterr().out == 'Exception for method analyze/workflow/log\n'
 
-        def checker():
-            return True
+    def test_the_callers_download_cancel_reaches_the_sender(self):
+        cancel = DownloadCancel()
+        seen = []
+        with cancellable_downloads(cancel):
+            jsonrpc._send_without_waiting('m', lambda: seen.append(_rpc_context.download_cancel), None)
+        jsonrpc._send_without_waiting('m', lambda: seen.append(getattr(_rpc_context, 'download_cancel', None)), None)
+        self.sent_what_was_queued()
+        assert seen == [cancel, None]
 
-        with mock.patch.object(jsonrpc, '_get_session', fake):
-            http_json_rpc(
-                token='t', uri='https://example.com/rpc', verify_ssl=True,
-                json_data={'method': 'm', 'params': {}},
-                fire_and_forget=True, retry=True,
-                check_allow_transmit=checker,
-            )
-        assert captured['futures'] is True
-        assert isinstance(captured['retry_obj'], RPCRetry)
+    def test_a_call_made_once_the_sender_is_shut_down_is_sent_on_the_callers_thread(self):
+        jsonrpc._fire_and_forget_executor().shutdown()
+        threads = []
+        jsonrpc._send_without_waiting('m', lambda: threads.append(threading.current_thread()), None)
+        assert threads == [threading.current_thread()]
 
-    def test_callback_handles_exception(self):
-        session = mock.MagicMock()
-        r_future = mock.MagicMock()
-        session.post.return_value = r_future
-        with mock.patch.object(jsonrpc, '_get_session', _patched_get_session(session)):
-            http_json_rpc(
-                token='t', uri='https://example.com/rpc', verify_ssl=True,
-                json_data={'method': 'm', 'params': {}},
-                fire_and_forget=True, retry=False,
-            )
-        callback = r_future.add_done_callback.call_args[0][0]
-        fail_future = mock.MagicMock()
-        failing_resp = mock.MagicMock()
-        failing_resp.raise_for_status.side_effect = RuntimeError('HTTP 500')
-        fail_future.result.return_value = failing_resp
-        with pytest.raises(RuntimeError):
-            callback(fail_future)
+    def test_a_forked_child_builds_a_sender_of_its_own(self):
+        parents = jsonrpc._fire_and_forget_executor()
+        jsonrpc._forget_the_parents_executor()
+        try:
+            assert jsonrpc._fire_and_forget_executor() is not parents
+        finally:
+            parents.shutdown(wait=True)
 
 
 @pytest.fixture
@@ -631,6 +616,15 @@ class TestSimpleRPCCallPath:
                                return_value='/tmp/download_file'):
             rpc = SimpleRPC('token', uri='https://example.com')
             assert rpc.document.view.download_stream() == '/tmp/download_file'
+
+    @pytest.mark.parametrize('transport, download', [
+        ('http_json_rpc', lambda rpc: rpc.document.view.download_stream(fire_and_forget=True)),
+        ('http_rest', lambda rpc: rpc.analyze.query.download_csv(project_id='p', fire_and_forget=True)),
+    ])
+    def test_a_fire_and_forget_download_is_sent_at_once_for_its_file(self, transport, download):
+        with mock.patch.object(jsonrpc, transport, return_value='/tmp/download_file'):
+            assert download(SimpleRPC('token', uri='https://example.com')) == '/tmp/download_file'
+        assert jsonrpc._fire_and_forget_sender is None
 
     def test_callable_token_is_invoked(self):
         calls = {'n': 0}

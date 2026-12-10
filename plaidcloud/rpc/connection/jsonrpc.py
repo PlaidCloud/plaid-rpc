@@ -1,11 +1,14 @@
 import contextlib
+import contextvars
+import copy
+import functools
 import os
 import socket
 import ssl
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urljoin
 
@@ -14,7 +17,6 @@ import requests
 import urllib3
 import urllib3.exceptions
 from requests.adapters import HTTPAdapter
-from requests_futures.sessions import FuturesSession
 from toolz.dicttoolz import assoc
 from urllib3 import PoolManager
 from urllib3.connection import HTTPConnection, HTTPSConnection
@@ -23,6 +25,7 @@ from urllib3.util.retry import Retry
 
 from plaidcloud.rpc.connection.rest_routes import (
     REST_ROUTES,
+    Request,
     RouteMissing,
     error_body,
     rest_error,
@@ -68,6 +71,8 @@ _shared_session = None
 _shared_rest_session = None
 _shared_context_sessions = {}
 _shared_context_lock = threading.Lock()
+_fire_and_forget_sender: ThreadPoolExecutor | None = None
+_fire_and_forget_lock = threading.Lock()
 
 # urllib3 keeps a fixed-size connection pool per host; once it's full, extra
 # concurrent requests open a connection that urllib3 then *discards* on return
@@ -79,9 +84,10 @@ DEFAULT_POOL_MAXSIZE = 32
 
 
 # REST reports a failure as a 5xx where json-rpc answered 200 with an error, so retrying a 5xx would run a
-# write that failed deterministically again and again. Only GET is retried on a status, and never a 500, which is the server's own failure, and the last 5xx is
-# returned (to become an RPCError) rather than raised as a RetryError. Connection failures retry for all. A 429 is
-# left to http_rest, which waits it out within its own bound (`_RestRetry`).
+# write that failed deterministically again and again. Only GET is retried on a status, and never a 500, which is
+# the server's own failure, and the last 5xx is returned (to become an RPCError) rather than raised as a
+# RetryError. Connection failures retry for all. `_RestRetry` leaves a 429 to http_rest, which waits it out within
+# its own bound (`_waited_out_rate_limit`).
 REST_RETRY = {'allowed_methods': ['GET'], 'status_forcelist': [502, 503, 504], 'raise_on_status': False}
 
 
@@ -93,8 +99,8 @@ def _pool_maxsize():
 
 
 def _get_shared_session(rest=False, ssl_context=None):
-    """Lazily build a module-level requests.Session for standard (non-streaming, non-fire-and-forget)
-    RPC and REST calls. Reusing one session amortises TCP+TLS handshakes across calls.
+    """Lazily build a module-level requests.Session for standard (non-streaming) RPC and REST calls,
+    fire-and-forget ones included. Reusing one session amortises TCP+TLS handshakes across calls.
 
     The mounted adapter holds a single RPCRetry that reads check_allow_transmit from the
     thread-local _rpc_context, so per-call cancellation still works on the shared session.
@@ -248,15 +254,14 @@ class _CancellableAdapter(_ContextAdapter):
 
 
 @contextlib.contextmanager
-def _get_session(*, shared: bool = False, futures: bool = False, retry_obj: Retry | int = 0,
+def _get_session(*, shared: bool = False, retry_obj: Retry | int = 0,
                  cancel: DownloadCancel | None = None, rest: bool = False,
                  ssl_context: ssl.SSLContext | None = None) -> Iterator[requests.Session]:
     """Yield a requests Session configured for an RPC call.
 
-    - shared=True: yield the lazily-built module-level Session. `futures` and `retry_obj`
-      are ignored; the shared session has its own RPCRetry that honours per-call
+    - shared=True: yield the lazily-built module-level Session. `retry_obj` is ignored;
+      the shared session has its own RPCRetry that honours per-call
       cancellation via the thread-local. NOT closed on exit — it is reused across calls.
-    - futures=True: yield a fresh FuturesSession with `retry_obj` on its adapter.
     - default: yield a fresh requests.Session with `retry_obj` on its adapter.
     - cancel: a DownloadCancel whose cancel() shuts down this session's connections.
     - ssl_context: the TLS context for this session's connections, instead of the default.
@@ -267,7 +272,7 @@ def _get_session(*, shared: bool = False, futures: bool = False, retry_obj: Retr
     if shared:
         yield _get_shared_session(rest=rest, ssl_context=ssl_context)
         return
-    session = FuturesSession() if futures else requests.Session()
+    session = requests.Session()
     try:
         adapter = (_CancellableAdapter(cancel, ssl_context=ssl_context, max_retries=retry_obj) if cancel
                    else _ContextAdapter(ssl_context, max_retries=retry_obj))
@@ -295,7 +300,9 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
         verify_ssl (bool): passed to requests. flag to check the server's certs, or not.
         json_data (json-encodable object): the payload to send
         proxies (dict): Dictionary mapping protocol or protocol and hostname to the URL of the proxy.
-        fire_and_forget (bool,optional): return from the method after the request is sent (not wait for response)
+        fire_and_forget (bool,optional): return None at once and send the request on the fire-and-forget thread
+            (`_send_without_waiting`). A method in STREAM_ENDPOINTS is sent at once all the same, as its result
+            is the file it writes.
         check_allow_transmit (callable, optional): For use in retry, callable method to see if retries are still valid to send
         retry (bool, optional): Whether or not to use retry at all, default True
         headers (dict, optional): Custom headers to send with the RPC
@@ -312,8 +319,8 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
         headers["Authorization"] = auth_header()
 
     # Inject W3C trace context so the RPC server can stitch this hop into the caller's
-    # trace. Runs in the calling coroutine before any FuturesSession/thread handoff, so it
-    # covers both sync and fire_and_forget paths. No-op when no tracer provider/active span.
+    # trace. Runs in the calling coroutine before a fire_and_forget call is handed to its
+    # thread, so it covers both paths. No-op when no tracer provider/active span.
     inject_trace_context(headers)
 
     # An id is always sent, even fire-and-forget: the server treats a missing id as a
@@ -335,34 +342,19 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
             if response.headers.get('Content-Type', '').partition(';')[0].strip().lower() == 'application/json':
                 return response.json()
             return _download_to_a_temp_file(response)
-    elif fire_and_forget:
-        retry_obj = RPCRetry(check_allow_transmit=check_allow_transmit) if retry else 0
-        with _get_session(futures=True, retry_obj=retry_obj, **tls) as session:
-            r_future = session.post(uri, headers=headers, data=payload, verify=verify_ssl, proxies=proxies,
-                                    allow_redirects=False)
 
-            # Adding a callback that will raise an exception if there was a problem with the request
-            def on_request_complete(request_future: Future) -> None:
+    def post() -> dict:
+        if not retry:
+            # Caller wants no retries. Fresh session keeps the shared session's retry config from leaking in.
+            with _get_session(retry_obj=0, **tls) as session:
                 try:
-                    response = request_future.result()
+                    response = session.post(uri, headers=headers, data=payload, verify=verify_ssl,
+                                            proxies=proxies, allow_redirects=False)
                     response.raise_for_status()
-                except:
+                    return response.json()
+                except Exception:
                     print(f'Exception for method {json_data.get("method")}')
                     raise
-
-            r_future.add_done_callback(on_request_complete)
-    elif not retry:
-        # Caller wants no retries. Fresh session keeps the shared session's retry config from leaking in.
-        with _get_session(retry_obj=0, **tls) as session:
-            try:
-                response = session.post(uri, headers=headers, data=payload, verify=verify_ssl,
-                                        proxies=proxies, allow_redirects=False)
-                response.raise_for_status()
-                return response.json()
-            except Exception:
-                print(f'Exception for method {json_data.get("method")}')
-                raise
-    else:
         with _get_session(shared=True, **tls) as session:
             _rpc_context.check_allow_transmit = check_allow_transmit
             try:
@@ -375,6 +367,65 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
                 raise
             finally:
                 _rpc_context.check_allow_transmit = None
+
+    if fire_and_forget:
+        _send_without_waiting(json_data.get('method'), post, check_allow_transmit)
+        return None
+    return post()
+
+
+def _send_without_waiting(method: str | None, send: Callable[[], Any],
+                          check_allow_transmit: Callable[[], bool] | None) -> None:
+    """Queues `send` for the fire-and-forget thread and returns at once: what a fire_and_forget call does.
+
+    One long-lived thread sends every fire-and-forget call the process makes, in the order they were made, so an
+    earlier state write for a step never lands after a later one. A slow call, such as one waiting out a 429, delays
+    the calls queued behind it but never the caller. `send` runs in a copy of the caller's contextvars (its
+    OpenTelemetry trace among them) and under the caller's `cancellable_downloads` cancel, if any. A call whose
+    `check_allow_transmit` says no by the time its turn comes is dropped unsent, and a failure is printed and
+    swallowed.
+
+    The thread is joined at interpreter exit, as concurrent.futures does, so a short-lived process still sends what
+    it queued. A call made once the interpreter is shutting down is sent at once instead, on the caller's thread.
+    """
+    cancel = getattr(_rpc_context, 'download_cancel', None)
+    try:
+        _fire_and_forget_executor().submit(
+            contextvars.copy_context().run, _send_unless_stopped, method, send, check_allow_transmit, cancel)
+    except RuntimeError:
+        _send_unless_stopped(method, send, check_allow_transmit, None)
+
+
+def _send_unless_stopped(method: str | None, send: Callable[[], Any], check_allow_transmit: Callable[[], bool] | None,
+                         cancel: DownloadCancel | None) -> None:
+    """Runs `send`, printing and swallowing its failure, unless `check_allow_transmit` says no."""
+    if check_allow_transmit and not check_allow_transmit():
+        return
+    try:
+        with cancellable_downloads(cancel) if cancel else contextlib.nullcontext():
+            send()
+    except Exception:  # noqa: BLE001
+        print(f'Exception for method {method}')
+
+
+def _fire_and_forget_executor() -> ThreadPoolExecutor:
+    """The executor whose single thread sends fire-and-forget calls, built on first use."""
+    global _fire_and_forget_sender
+    with _fire_and_forget_lock:
+        if _fire_and_forget_sender is None:
+            _fire_and_forget_sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix='plaidcloud-rpc-fire-and-forget')
+        return _fire_and_forget_sender
+
+
+def _forget_the_parents_executor() -> None:
+    """A forked child has none of its parent's threads, so it builds a fire-and-forget executor of its own."""
+    global _fire_and_forget_sender, _fire_and_forget_lock
+    _fire_and_forget_sender = None
+    _fire_and_forget_lock = threading.Lock()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_forget_the_parents_executor)
 
 
 def _download_to_a_temp_file(response: requests.Response) -> str:
@@ -675,6 +726,11 @@ class SimpleRPC(PlainRPCCommon):
 
     With `rest_only`, nothing is sent to /json-rpc: a method with no REST route, or that the tenant has no route
     for, raises RPCError with code -32601, and one whose arguments REST cannot take, -32602.
+
+    A call with `fire_and_forget=True` returns None at once: a copy of its arguments is sent on the fire-and-forget
+    thread (`_send_without_waiting`), over REST or /json-rpc as it would be sent otherwise, and its failure is
+    printed rather than raised. A rest_only call that cannot go over REST still raises, as nothing needs sending to
+    know it. A download is sent at once all the same, as its result is the file it writes.
     """
     call_rest = None
 
@@ -690,7 +746,20 @@ class SimpleRPC(PlainRPCCommon):
         self.__auth_token = token
 
         def call_rpc(method_path: str, params: dict, fire_and_forget: bool = False) -> Any:
+            if fire_and_forget:
+                params = copy.deepcopy(params)
             request = rest_request(method_path, params)
+            if request is None and rest_only:
+                if method_path in REST_ROUTES:
+                    raise RPCError(f'{method_path} cannot be sent these arguments over REST', code=-32602)
+                raise RPCError(f'{method_path} is not available on this server', code=-32601)
+            if not fire_and_forget or method_path in STREAM_ENDPOINTS or (request is not None and request.stream):
+                return send(method_path, params, request)
+            _send_without_waiting(method_path, functools.partial(send, method_path, params, request),
+                                  check_allow_transmit)
+            return None
+
+        def send(method_path: str, params: dict, request: Request | None) -> Any:
             if request is not None:
                 try:
                     return call_routed(request)
@@ -698,16 +767,6 @@ class SimpleRPC(PlainRPCCommon):
                     if rest_only:
                         raise RPCError(f'{method_path} is not available on this server', code=-32601) from None
                     # a tenant on an older tag has no such route; its /json-rpc still has the method
-                except Exception:
-                    # Fire-and-forget never raised: json-rpc's future swallowed the failure after the send
-                    if not fire_and_forget:
-                        raise
-                    print(f'Exception for method {method_path}')
-                    return None
-            if rest_only:
-                if method_path in REST_ROUTES:
-                    raise RPCError(f'{method_path} cannot be sent these arguments over REST', code=-32602)
-                raise RPCError(f'{method_path} is not available on this server', code=-32601)
             if callable(token):
                 http_token = token()
             else:
@@ -721,7 +780,6 @@ class SimpleRPC(PlainRPCCommon):
                         'params': params,
                     },
                     proxies=proxies,
-                    fire_and_forget=fire_and_forget,
                     check_allow_transmit=check_allow_transmit,
                     retry=retry,
                     headers=headers,

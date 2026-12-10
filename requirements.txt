@@ -4,7 +4,6 @@ packaging
 PyJWT
 PyYAML
 requests
-requests-futures
 meteorjson[orjson]>=3.13.0  # orjson with PYSEC-2026-4403..4406 fixed; the extra makes `import orjson` load it
 SQLAlchemy<2.1  # 2.1 renamed ORMSelectCompileState; snowflake-sqlalchemy breaks at import
 toolz
