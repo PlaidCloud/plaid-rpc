@@ -76,6 +76,15 @@ class TestPlaidXLConnect:
         rpc = PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t', verify_ssl=True)
         assert rpc.verify_ssl is True
 
+    def test_alias_sets_are_read_over_rest_rather_than_refused_as_missing(self):
+        rpc = PlaidXLConnect(rpc_uri='https://example.com/rpc', auth_token='t', verify_ssl=False)
+        with (mock.patch.object(jsonrpc, 'http_rest', return_value=['Label']) as http_rest,
+              mock.patch.object(jsonrpc, 'http_json_rpc') as http_json_rpc):
+            assert rpc.analyze.dimension.get_aliases(project_id='p', name='d') == ['Label']
+        (_token, _uri, verb, path, _verify), kwargs = http_rest.call_args
+        assert (verb, path, kwargs['params']) == ('GET', 'analyze/dimension/aliases', {'project_id': 'p', 'name': 'd'})
+        http_json_rpc.assert_not_called()
+
 
 class TestConnectVerifySsl:
     """Connect used to build the transport without verify_ssl, so SimpleRPC coerced its own

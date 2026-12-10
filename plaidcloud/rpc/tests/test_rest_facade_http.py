@@ -4,6 +4,7 @@ whole transport is exercised and not a mocked `http_rest`."""
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 import pytest
 
@@ -26,9 +27,11 @@ class Server:
                 raw = self.rfile.read(length)
                 body = json.loads(raw) if raw else None
                 outer.seen.append((self.command, self.path, body, self.headers.get('Authorization')))
-                status, payload = outer.answer(self.command, self.path, body)
+                status, payload, *extra_headers = outer.answer(self.command, self.path, body)
                 data = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
                 self.send_response(status)
+                for name, value in (extra_headers[0] if extra_headers else {}).items():
+                    self.send_header(name, value)
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -200,3 +203,125 @@ def test_a_json_rpc_http_error_other_than_missing_is_raised(server, rpc):
     with pytest.raises(Exception) as raised:
         rpc.analyze.query.query(project_id='p', query='select 1')
     assert not isinstance(raised.value, RPCError)
+
+
+# plaid's rate limiter refuses /rest/ calls before any handler runs, with Retry-After: 60 and its own header
+LIMITER_BODY = {'detail': 'Rate limit exceeded. Try again later.', 'request_id': 'r'}
+LIMITER_HEADER = {jsonrpc.RATE_LIMITED_HEADER: '1'}
+RATE_LIMITED = (429, LIMITER_BODY, {'Retry-After': '60', **LIMITER_HEADER})
+# A REST handler's own 429, after its work, through plaid's error handlers
+UPSTREAM_THROTTLED = (429, {'detail': 'Anaplan is rate-limiting this tenant', 'code': -1001,
+                            'type': 'UpstreamRateLimitedError'}, {'Retry-After': '60'})
+
+
+def rest_answers(*answers):
+    """Answers the REST calls with `answers` in turn, then the last one from then on, and /json-rpc with a success."""
+    queue = list(answers)
+
+    def answer(verb, path, body):
+        if not path.startswith('/rest/v1/'):
+            return JSON_RPC_OK
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+    return answer
+
+
+@pytest.fixture
+def waits():
+    """Each second of a rate-limit wait, passed at once."""
+    with mock.patch.object(threading.Event, 'wait', return_value=False) as wait:
+        yield wait
+
+
+def waited(waits):
+    return sum(call.args[0] for call in waits.call_args_list if call.args)
+
+
+@pytest.mark.parametrize('verb', ['PUT', 'POST', 'DELETE'])
+def test_a_write_the_rate_limiter_refused_is_sent_again_after_retry_after(server, rpc, waits, verb):
+    server.answer = rest_answers(RATE_LIMITED, (200, {'done': True}))
+    assert rpc.call_rest(verb, 'analyze/workflow/step-state', body={'state': None}) == {'done': True}
+    assert [seen[:3] for seen in server.seen] == [(verb, '/rest/v1/analyze/workflow/step-state', {'state': None})] * 2
+    assert waited(waits) == 60
+
+
+def test_a_routed_write_waits_out_the_rate_limiter(server, rpc, waits):
+    server.answer = rest_answers(RATE_LIMITED, (200, None))
+    rpc.analyze.workflow.set_step_state(project_id='p', workflow_id='w', step_id='s', state=None)
+    assert [(verb, path) for verb, path, _, _ in server.seen] == [('PUT', '/rest/v1/analyze/workflow/step-state')] * 2
+
+
+@pytest.mark.parametrize('answer', [
+    (429, LIMITER_BODY, LIMITER_HEADER),
+    (429, LIMITER_BODY, {'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT', **LIMITER_HEADER}),
+    (429, LIMITER_BODY, {'Retry-After': '61', **LIMITER_HEADER}),
+    (429, LIMITER_BODY, {'Retry-After': '60'}),
+    UPSTREAM_THROTTLED,
+], ids=['no-retry-after', 'retry-after-date', 'retry-after-past-the-window', 'plaid-without-the-header',
+        'handler-429'])
+def test_a_write_answered_429_otherwise_fails_at_once(server, rpc, waits, answer):
+    server.answer = rest_answers(answer)
+    with pytest.raises(RPCError) as raised:
+        rpc.call_rest('POST', 'analyze/anaplan/view-read-to-table', body={})
+    assert raised.value.code == 429
+    assert len(server.seen) == 1
+    assert waited(waits) == 0
+
+
+@pytest.mark.parametrize('status', [500, 502, 503, 504])
+def test_a_5xx_on_a_write_fails_at_once_even_with_retry_after(server, rpc, waits, status):
+    server.answer = rest_answers((status, {'detail': 'busy'}, {'Retry-After': '1'}))
+    with pytest.raises(RPCError) as raised:
+        rpc.call_rest('PUT', 'analyze/workflow/step-state', body={})
+    assert raised.value.code == status
+    assert len(server.seen) == 1
+
+
+@pytest.mark.parametrize('verb', ['GET', 'POST'])
+def test_the_wait_is_bounded_at_three_retries_of_sixty_seconds(server, rpc, waits, verb):
+    server.answer = rest_answers(RATE_LIMITED)
+    with pytest.raises(RPCError) as raised:
+        rpc.call_rest(verb, 'analyze/table/exists', body=None if verb == 'GET' else {})
+    assert raised.value.code == 429
+    assert len(server.seen) == 4
+    assert waited(waits) == 180
+
+
+def test_a_get_waits_out_any_429_with_retry_after(server, rpc, waits):
+    server.answer = rest_answers(UPSTREAM_THROTTLED, (200, ['sheet']))
+    assert rpc.call_rest('GET', 'analyze/connection/gspread-spreadsheets') == ['sheet']
+    assert len(server.seen) == 2
+
+
+def test_a_cancelled_call_stops_waiting(server, waits):
+    server.answer = rest_answers(RATE_LIMITED, (200, True))
+    checks = iter([True] * 10 + [False])
+    with pytest.raises(jsonrpc.RPCCancelledError):
+        jsonrpc.http_rest('tok', server.uri, 'POST', 'analyze/workflow/queue', body={},
+                          check_allow_transmit=lambda: next(checks))
+    assert len(server.seen) == 1
+    assert waited(waits) == 10
+
+
+def test_a_download_cancel_ends_the_wait_of_a_call_made_inside_it(server, waits):
+    server.answer = rest_answers(RATE_LIMITED, (200, True))
+    cancel = jsonrpc.DownloadCancel()
+    cancel.stopped.set()
+    with jsonrpc.cancellable_downloads(cancel), pytest.raises(jsonrpc.RPCCancelledError):
+        jsonrpc.http_rest('tok', server.uri, 'POST', 'analyze/workflow/queue', body={})
+    assert len(server.seen) == 1
+    assert waited(waits) == 0
+
+
+@pytest.mark.parametrize('method, status, retried', [
+    ('GET', 429, False), ('POST', 429, False), ('GET', 503, True), ('GET', 502, True), ('POST', 503, False),
+])
+def test_urllib3_leaves_every_429_on_the_rest_session_to_http_rest(method, status, retried):
+    assert jsonrpc._RestRetry(**jsonrpc.REST_RETRY).is_retry(method, status, has_retry_after=True) is retried
+
+
+def test_a_call_made_without_retries_does_not_wait(server, waits):
+    server.answer = rest_answers(RATE_LIMITED, (200, True))
+    with pytest.raises(RPCError):
+        jsonrpc.http_rest('tok', server.uri, 'POST', 'analyze/workflow/queue', body={}, retry=False)
+    assert len(server.seen) == 1
+    assert waited(waits) == 0

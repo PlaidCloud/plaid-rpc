@@ -1,11 +1,12 @@
 
+import json
 from unittest import mock
 
 import pytest
 
 from plaidcloud.rpc.connection import jsonrpc
 from plaidcloud.rpc.connection.jsonrpc import SimpleRPC
-from plaidcloud.rpc.connection.rest_routes import REST_ROUTES
+from plaidcloud.rpc.connection.rest_routes import REST_ROUTES, rest_request
 
 
 @pytest.fixture
@@ -23,6 +24,14 @@ def rest_call(rest):
     (token, uri, verb, path, _verify), kwargs = rest.call_args
     assert (token, uri) == ('tok', 'https://example.com/json-rpc')
     return verb, path, kwargs['params'], kwargs['body']
+
+
+def rpc_method(client, method_path):
+    """The SimpleRPC callable for `method_path`, e.g. client.analyze.table.exists for 'analyze/table/exists'."""
+    func = client
+    for part in method_path.split('/'):
+        func = getattr(func, part)
+    return func
 
 
 CASES = [
@@ -143,6 +152,8 @@ CASES = [
      ('GET', 'organization/migration/connection-decrypt-probe', {'timeout_s': 5}, None)),
     ('analyze/dimension/get_version', {'project_id': 'p', 'name': 'd'},
      ('POST', 'analyze/dimension/version', None, {'project_id': 'p', 'name': 'd'})),
+    ('analyze/dimension/get_aliases', {'project_id': 'p', 'name': 'd'},
+     ('GET', 'analyze/dimension/aliases', {'project_id': 'p', 'name': 'd'}, None)),
     ('organization/migration/dimension_read_probe', {'sample_limit': 3, 'timeout_s': 5},
      ('GET', 'organization/migration/dimension-read-probe', {'sample_limit': 3, 'timeout_s': 5}, None)),
 ]
@@ -151,10 +162,7 @@ CASES = [
 @pytest.mark.parametrize('method_path, params, expected', CASES, ids=[c[0] for c in CASES])
 def test_routed_call_reaches_its_rest_twin(transport, method_path, params, expected):
     client, rest, json_rpc = transport
-    func = client
-    for part in method_path.split('/'):
-        func = getattr(func, part)
-    assert func(**params) == {'rest': True}
+    assert rpc_method(client, method_path)(**params) == {'rest': True}
     assert rest_call(rest) == expected
     json_rpc.assert_not_called()
 
@@ -171,6 +179,112 @@ def test_unsetting_a_variable_sends_null_value(transport):
     client.analyze.workflow.set_variable(project_id='p', workflow_id='w', variable_id='v', run_id='r')
     assert rest_call(rest) == ('PUT', 'analyze/workflow/set-variable', None,
                                {'project_id': 'p', 'workflow_id': 'w', 'variable_id': 'v', 'run_id': 'r', 'value': None})
+
+
+STEP = {'project_id': 'p', 'workflow_id': 'w', 'run_id': 'r', 'step_id': 's'}
+
+# A None json-rpc handed core as None, where REST's own default for the param is something else
+NONE_SENT_AS_NULL = [
+    ('analyze/connection/get_config', 'environment_id'),
+    ('analyze/dimension/get_children_flattened', 'hierarchy'),
+    *[('analyze/dimension/get_hierarchy', p) for p in ('node', 'hierarchy', 'leaf_only')],
+    ('analyze/dimension/get_leaves', 'hierarchy'),
+    *[('analyze/dimension/hierarchy_table', p) for p in ('hierarchy', 'inherit_properties', 'include_inherited_columns')],
+    ('analyze/project/log', 'level'),
+    ('analyze/query/download_csv', 'encoding'),
+    ('analyze/query/upsert', 'recreate'),
+    ('analyze/step/log', 'level'),
+    ('analyze/step/log', 'branch'),
+    *[('analyze/table/create', p) for p in
+      ('memo', 'versioned', 'read_only', 'orientation', 'view', 'countrows', 'storage_ttl')],
+    ('analyze/table/create_data_load', 'load_greenplum_parquet'),
+    ('analyze/table/execute_data_load', 'append'),
+    *[('analyze/table/load_csv', p) for p in
+      ('date_format', 'handle_trailing_negatives', 'append', 'update_table_shape', 'compressed')],
+    ('analyze/table/load_parquet', 'append'),
+    ('analyze/table/load_parquet', 'update_table_shape'),
+    ('analyze/table/touch', 'overwrite'),
+    ('analyze/table/touch', 'as_view'),
+    *[('analyze/table/update_shape', p) for p in ('update_stats', 'include_views', 'update_reporting_views')],
+    ('analyze/tm1/query', 'source_mode'),
+    ('analyze/tm1/query', 'suppress_zeros'),
+    *[('analyze/udf/create', p) for p in ('kind', 'extension', 'view_manager', 'view_explorer')],
+    ('analyze/udf/set_code', 'message'),
+    ('analyze/workflow/log', 'level'),
+    ('analyze/workflow/queue', 'resume'),
+    ('analyze/workflow/queue', 'in_parallel'),
+    ('analyze/workflow/range_start', 'resume'),
+    ('analyze/workflow/set_running', 'overwrite'),
+    ('analyze/workflow/set_step_state', 'state'),
+    ('analyze/workflow/set_step_state', 'branch'),
+    ('analyze/workflow/start', 'log_event'),
+    ('analyze/workflow/start', 'simulate'),
+    ('analyze/workflow/stop', 'state'),
+    ('analyze/workflow/stop', 'propagate'),
+]
+NONE_SENT_AS_NULL_IDS = [f'{method_path}:{param}' for method_path, param in NONE_SENT_AS_NULL]
+
+
+def test_every_param_a_route_sends_as_null_is_listed_here():
+    assert sorted(NONE_SENT_AS_NULL) == sorted((m, p) for m, route in REST_ROUTES.items() for p in route.nulls)
+
+
+@pytest.mark.parametrize('method_path, param', NONE_SENT_AS_NULL, ids=NONE_SENT_AS_NULL_IDS)
+def test_rest_request_sends_a_none_as_null(method_path, param):
+    assert rest_request(method_path, {'project_id': 'p', param: None}).body == {'project_id': 'p', param: None}
+
+
+@pytest.mark.parametrize('method_path, param', NONE_SENT_AS_NULL, ids=NONE_SENT_AS_NULL_IDS)
+def test_simple_rpc_sends_a_none_as_null(transport, method_path, param):
+    client, rest, json_rpc = transport
+    rpc_method(client, method_path)(project_id='p', **{param: None})
+    assert rest_call(rest)[3] == {'project_id': 'p', param: None}
+    json_rpc.assert_not_called()
+
+
+@pytest.mark.parametrize('method_path, param', NONE_SENT_AS_NULL, ids=NONE_SENT_AS_NULL_IDS)
+def test_a_param_left_out_stays_out_for_rest_to_default(method_path, param):
+    assert param not in rest_request(method_path, {'project_id': 'p'}).body
+
+
+def test_a_step_stopped_with_state_none_is_sent_state_null():
+    assert rest_request('analyze/workflow/set_step_state', {**STEP, 'state': None}).body == {**STEP, 'state': None}
+
+
+def test_a_step_set_without_a_state_leaves_rest_its_done_default():
+    assert rest_request('analyze/workflow/set_step_state', STEP).body == STEP
+
+
+def test_simple_rpc_puts_state_null_on_the_wire():
+    session = mock.MagicMock()
+    session.request.return_value = mock.Mock(status_code=200, content=b'', text='')
+    with mock.patch.object(jsonrpc, '_get_session') as get_session:
+        get_session.return_value.__enter__.return_value = session
+        client = SimpleRPC('tok', uri='https://example.com/json-rpc', verify_ssl=True)
+        assert client.analyze.workflow.set_step_state(**STEP, state=None) is None
+    args, kwargs = session.request.call_args
+    assert args == ('PUT', 'https://example.com/rest/v1/analyze/workflow/step-state')
+    assert json.loads(kwargs['data']) == {**STEP, 'state': None}
+
+
+@pytest.mark.parametrize('params', [
+    {'member_id': 'm'},
+    {'member_id': 'm', 'group_ids': None},
+], ids=['left out', 'None'])
+def test_security_groups_without_a_list_send_null_rather_than_clear_every_group(transport, params):
+    client, rest, _ = transport
+    expected = {'member_id': 'm', 'group_ids': None}
+    assert rest_request('identity/member/set_security_groups', params).body == expected
+    client.identity.member.set_security_groups(**params)
+    assert rest_call(rest)[3] == expected
+
+
+def test_setting_a_variable_to_none_sends_null_value(transport):
+    client, rest, _ = transport
+    params = {'project_id': 'p', 'workflow_id': 'w', 'variable_id': 'v', 'value': None}
+    assert rest_request('analyze/workflow/set_variable', params).body == params
+    client.analyze.workflow.set_variable(**params)
+    assert rest_call(rest)[3] == params
 
 
 def test_no_content_response_is_none(transport):
@@ -215,13 +329,28 @@ def test_no_content_response_is_none(transport):
 ])
 def test_unroutable_call_falls_back_to_json_rpc(transport, method_path, params):
     client, rest, json_rpc = transport
-    func = client
-    for part in method_path.split('/'):
-        func = getattr(func, part)
-    assert func(**params) == 'rpc'
+    assert rpc_method(client, method_path)(**params) == 'rpc'
     rest.assert_not_called()
     assert json_rpc.call_args.args[3]['method'] == method_path
     assert json_rpc.call_args.args[3]['params'] == params
+
+
+def test_dag_has_no_rest_request_so_the_runner_gets_its_stored_layout():
+    assert rest_request('analyze/workflow/dag', {'project_id': 'p', 'workflow_id': 'w'}) is None
+
+
+def test_simple_rpc_posts_dag_to_json_rpc():
+    session = mock.MagicMock()
+    session.post.return_value.json.return_value = {'id': 1, 'ok': True, 'result': {'nodes': [], 'edges': []}}
+    with mock.patch.object(jsonrpc, '_get_session') as get_session:
+        get_session.return_value.__enter__.return_value = session
+        client = SimpleRPC('tok', uri='https://example.com/json-rpc/', verify_ssl=True)
+        assert client.analyze.workflow.dag(project_id='p', workflow_id='w') == {'nodes': [], 'edges': []}
+    session.request.assert_not_called()
+    (url,), kwargs = session.post.call_args
+    assert url == 'https://example.com/json-rpc/analyze/workflow/dag'
+    body = json.loads(kwargs['data'])
+    assert (body['method'], body['params']) == ('analyze/workflow/dag', {'project_id': 'p', 'workflow_id': 'w'})
 
 
 def test_bearer_token_and_url_of_a_routed_call():
@@ -241,6 +370,8 @@ def test_every_route_is_a_rest_path():
     for method_path, route in REST_ROUTES.items():
         assert route.verb in ('GET', 'POST', 'PUT', 'DELETE'), method_path
         assert not route.path.startswith('/'), method_path
+        # a query string cannot carry a null
+        assert route.verb in ('POST', 'PUT') or not (route.nulls or route.absent_nulls), method_path
 
 
 def test_references_of_a_list_of_one_answers_a_dict(transport):
