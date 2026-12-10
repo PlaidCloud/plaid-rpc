@@ -21,7 +21,8 @@ class Route(NamedTuple):
     verb: str
     path: str  # under /rest/v1
     adapt: Callable[[dict], dict | None] | None = None  # reshapes the params, or returns None to use /json-rpc
-    nulls: tuple = ()  # params sent as null when absent, where REST reads omission differently
+    nulls: tuple = ()  # params whose None is sent as null, not dropped, where REST's default for them is not None
+    absent_nulls: tuple = ()  # params sent as null when None or left out, where REST reads omission differently
     empty: tuple | None = None  # (list param, result): an empty list is answered without a request
     finish: Callable[[dict, Any], Any] | None = None  # (params, REST result) -> the result RPC returned
     recover: Callable[[int, dict], Any] | None = None  # (status, error body) -> RPC's result for an error REST raises
@@ -114,7 +115,7 @@ REST_ROUTES = {
     'analyze/dimension/lookup_by_name': Route('GET', 'analyze/dimension/lookup-by-name'),
     'analyze/onboarding/publish_sample': Route('POST', 'analyze/onboarding/publish-sample', recover=_publish_sample_status),
     'analyze/project/get_project_schema': Route('GET', 'analyze/project/project-schema'),
-    'analyze/project/log': Route('POST', 'analyze/project/log'),
+    'analyze/project/log': Route('POST', 'analyze/project/log', nulls=('level',)),
     'analyze/project/lookup_by_full_path': Route('GET', 'analyze/project/lookup-by-full-path'),
     'analyze/project/lookup_by_name': Route('GET', 'analyze/project/lookup-by-name'),
     'analyze/project/project': Route('GET', 'analyze/project/project'),
@@ -122,26 +123,28 @@ REST_ROUTES = {
     'analyze/project/variable_values': Route('GET', 'analyze/project/variable-values'),
     'analyze/project/variables': Route('GET', 'analyze/project/variables'),
     'analyze/query/download_arrow': Route('POST', 'analyze/query/arrow', stream=True),
-    'analyze/query/download_csv': Route('POST', 'analyze/query/csv', stream=True),
+    'analyze/query/download_csv': Route('POST', 'analyze/query/csv', nulls=('encoding',), stream=True),
     'analyze/query/dialect': Route('GET', 'analyze/query/dialect'),
-    'analyze/query/upsert': Route('POST', 'analyze/query/upsert'),
+    'analyze/query/upsert': Route('POST', 'analyze/query/upsert', nulls=('recreate',)),
     'analyze/query/retrieve_dimension_batch': Route('POST', 'analyze/query/retrieve-dimension-batch', adapt=_dimension_batch),
     'analyze/query/retrieve_dimension_value': Route('POST', 'analyze/query/retrieve-dimension-value', adapt=_dimension_value),
     'analyze/query/retrieve_dimension_values': Route('POST', 'analyze/query/retrieve-dimension-values', adapt=_dimension_value),
-    'analyze/step/log': Route('POST', 'analyze/step/log'),
+    'analyze/step/log': Route('POST', 'analyze/step/log', nulls=('level', 'branch')),
     'analyze/step/lookup_by_full_path': Route('GET', 'analyze/step/lookup-by-full-path'),
     'analyze/step/lookup_by_name': Route('GET', 'analyze/step/lookup-by-name'),
     'analyze/step/step': Route('GET', 'analyze/step/step'),
     'analyze/table/clear_data': Route('DELETE', 'analyze/table/clear-data'),
-    'analyze/table/create': Route('POST', 'analyze/table/table', adapt=_table_create),
-    'analyze/table/create_data_load': Route('POST', 'analyze/table/data-load'),
+    'analyze/table/create': Route('POST', 'analyze/table/table', adapt=_table_create, nulls=(
+        'memo', 'versioned', 'read_only', 'orientation', 'view', 'countrows', 'storage_ttl')),
+    'analyze/table/create_data_load': Route('POST', 'analyze/table/data-load', nulls=('load_greenplum_parquet',)),
     'analyze/table/create_directory_paths': Route('POST', 'analyze/table/directory-paths'),
     'analyze/table/create_snapshot': Route('POST', 'analyze/table/snapshot'),
     'analyze/table/delete': Route('DELETE', 'analyze/table/table', adapt=_table_delete),
-    'analyze/table/execute_data_load': Route('POST', 'analyze/table-import/execute-data-load'),
+    'analyze/table/execute_data_load': Route('POST', 'analyze/table-import/execute-data-load', nulls=('append',)),
     'analyze/table/exists': Route('GET', 'analyze/table/exists'),
     'analyze/table/get_snapshots': Route('GET', 'analyze/table/snapshots'),
-    'analyze/table/load_csv': Route('POST', 'analyze/table-import/load-csv'),
+    'analyze/table/load_csv': Route('POST', 'analyze/table-import/load-csv', nulls=(
+        'date_format', 'handle_trailing_negatives', 'append', 'update_table_shape', 'compressed')),
     'analyze/table/lookup_by_full_path': Route('GET', 'analyze/table/lookup-by-full-path'),
     'analyze/table/lookup_by_name': Route('GET', 'analyze/table/lookup-by-name'),
     'analyze/table/references': Route('GET', 'analyze/table/references', empty=('table_id', {}), finish=_references),
@@ -149,12 +152,13 @@ REST_ROUTES = {
     'analyze/table/table': Route('GET', 'analyze/table/table'),
     'analyze/table/table_meta': Route('GET', 'analyze/table/table-meta'),
     'analyze/table/tables': Route('GET', 'analyze/table/tables'),
-    'analyze/table/touch': Route('POST', 'analyze/table/touch'),
-    'analyze/table/update_shape': Route('PUT', 'analyze/table/shape'),
-    'analyze/tm1/query': Route('POST', 'analyze/tm1/query'),
-    'analyze/udf/create': Route('POST', 'analyze/udf/udf'),
+    'analyze/table/touch': Route('POST', 'analyze/table/touch', nulls=('overwrite', 'as_view')),
+    'analyze/table/update_shape': Route('PUT', 'analyze/table/shape', nulls=(
+        'update_stats', 'include_views', 'update_reporting_views')),
+    'analyze/tm1/query': Route('POST', 'analyze/tm1/query', nulls=('source_mode', 'suppress_zeros')),
+    'analyze/udf/create': Route('POST', 'analyze/udf/udf', nulls=('kind', 'extension', 'view_manager', 'view_explorer')),
     'analyze/udf/get_code': Route('GET', 'analyze/udf/code'),
-    'analyze/udf/set_code': Route('PUT', 'analyze/udf/code'),
+    'analyze/udf/set_code': Route('PUT', 'analyze/udf/code', nulls=('message',)),
     'analyze/udf/udf': Route('GET', 'analyze/udf/udf'),
     'analyze/udf/udfs': Route('GET', 'analyze/udf/udfs'),
     'analyze/workflow/clear_all_steps': Route('POST', 'analyze/workflow/clear-all-steps'),
@@ -163,21 +167,22 @@ REST_ROUTES = {
     'analyze/workflow/dag': Route('GET', 'analyze/workflow/dag'),
     'analyze/workflow/is_queued': Route('GET', 'analyze/workflow/is-queued'),
     'analyze/workflow/is_running': Route('GET', 'analyze/workflow/is-running'),
-    'analyze/workflow/log': Route('POST', 'analyze/workflow/log'),
+    'analyze/workflow/log': Route('POST', 'analyze/workflow/log', nulls=('level',)),
     'analyze/workflow/lookup_by_full_path': Route('GET', 'analyze/workflow/lookup-by-full-path'),
     'analyze/workflow/lookup_by_name': Route('GET', 'analyze/workflow/lookup-by-name'),
-    'analyze/workflow/queue': Route('POST', 'analyze/workflow/queue', adapt=_queue),
-    'analyze/workflow/range_start': Route('POST', 'analyze/workflow/range-start'),
-    'analyze/workflow/set_running': Route('PUT', 'analyze/workflow/set-running'),
+    'analyze/workflow/queue': Route('POST', 'analyze/workflow/queue', adapt=_queue, nulls=('resume', 'in_parallel')),
+    'analyze/workflow/range_start': Route('POST', 'analyze/workflow/range-start', nulls=('resume',)),
+    'analyze/workflow/set_running': Route('PUT', 'analyze/workflow/set-running', nulls=('overwrite',)),
     'analyze/workflow/set_step_loop': Route('PUT', 'analyze/workflow/step-loop'),
     'analyze/workflow/set_step_retry': Route('PUT', 'analyze/workflow/step-retry'),
-    'analyze/workflow/set_step_state': Route('PUT', 'analyze/workflow/step-state', adapt=_step_state),
-    'analyze/workflow/set_variable': Route('PUT', 'analyze/workflow/set-variable', nulls=('value',)),
-    'analyze/workflow/start': Route('POST', 'analyze/workflow/start'),
+    'analyze/workflow/set_step_state': Route('PUT', 'analyze/workflow/step-state', adapt=_step_state,
+                                             nulls=('state', 'branch')),
+    'analyze/workflow/set_variable': Route('PUT', 'analyze/workflow/set-variable', absent_nulls=('value',)),
+    'analyze/workflow/start': Route('POST', 'analyze/workflow/start', nulls=('log_event', 'simulate')),
     'analyze/workflow/state': Route('GET', 'analyze/workflow/state'),
     'analyze/workflow/step_state': Route('GET', 'analyze/workflow/step-state'),
     'analyze/workflow/steps_state_all': Route('GET', 'analyze/workflow/steps-state-all'),
-    'analyze/workflow/stop': Route('POST', 'analyze/workflow/stop'),
+    'analyze/workflow/stop': Route('POST', 'analyze/workflow/stop', nulls=('state', 'propagate')),
     'analyze/workflow/structure': Route('GET', 'analyze/workflow/structure'),
     'analyze/workflow/variable_values': Route('GET', 'analyze/workflow/variable-values'),
     'analyze/workflow/workflow': Route('GET', 'analyze/workflow/workflow'),
@@ -191,7 +196,7 @@ REST_ROUTES = {
     'identity/me/scopes': Route('GET', 'identity/me/scopes'),
     'identity/member/create': Route('POST', 'identity/member/member'),
     'identity/member/members': Route('GET', 'identity/member/members', adapt=_members),
-    'identity/member/set_security_groups': Route('PUT', 'identity/member/security-groups'),
+    'identity/member/set_security_groups': Route('PUT', 'identity/member/security-groups', absent_nulls=('group_ids',)),
     'organization/migration/trigger_migration_backups': Route('POST', 'organization/migration/trigger-migration-backups'),
     'organization/migration/pause_all_scheduled_events': Route('POST', 'organization/migration/pause-all-scheduled-events'),
     'organization/migration/remap_completeness_scan': Route('POST', 'organization/migration/remap-completeness-scan'),
@@ -216,7 +221,7 @@ REST_ROUTES = {
     'analyze/table/copy_macro_port': Route('POST', 'analyze/table/copy-macro-port'),
     'analyze/table/create_run_schema': Route('POST', 'analyze/table/run-schema'),
     'analyze/table/drop_run_schema': Route('DELETE', 'analyze/table/run-schema'),
-    'analyze/table/load_parquet': Route('POST', 'analyze/table/load-parquet'),
+    'analyze/table/load_parquet': Route('POST', 'analyze/table/load-parquet', nulls=('append', 'update_table_shape')),
     'analyze/workflow/acquire_node_lock': Route('POST', 'analyze/workflow/acquire-node-lock'),
     'analyze/workflow/release_node_lock': Route('POST', 'analyze/workflow/release-node-lock'),
     'analyze/workflow/set_node_terminal_state': Route('PUT', 'analyze/workflow/node-terminal-state'),
@@ -288,7 +293,10 @@ def rest_error(status, body, error):
 
 def rest_request(method_path, params):
     """The REST request that does what RPC `method_path` does with `params`, or None when it has to go over
-    /json-rpc."""
+    /json-rpc.
+
+    A None param is left out, so REST applies its own default, unless the route lists it in `nulls` (sent as null, so
+    core gets the None json-rpc handed it) or `absent_nulls` (sent as null even when left out)."""
     route = REST_ROUTES.get(method_path)
     if route is None:
         return None
@@ -298,7 +306,7 @@ def rest_request(method_path, params):
     if route.empty and params.get(route.empty[0]) == []:
         return Request(None, None, None, None, lambda _: route.empty[1], None)
     params = {k: v for k, v in params.items() if v is not None or k in route.nulls}
-    params |= {k: None for k in route.nulls if k not in params}
+    params |= {k: None for k in route.absent_nulls if k not in params}
     recover = route.recover or (lambda status, body: None)
     if route.verb in ('GET', 'DELETE'):
         if 'sort' in params:
