@@ -2,6 +2,11 @@
 
 `REST_ROUTES` maps an RPC method path ('analyze/table/exists') to the REST endpoint that does the same work. A
 method that is not here, or whose arguments its REST twin cannot take, goes over /json-rpc as before.
+
+`analyze/workflow/dag` is left out on purpose. REST's /dag serves the canvas: it hides a container that fails
+validation, resets an unreadable key to its default, drops an unreadable edge and fills a null `enabled` with true.
+workflow-runner's Advanced executor runs the layout it gets, so over REST it would run a different workflow from
+the one stored.
 """
 
 import datetime
@@ -166,7 +171,6 @@ REST_ROUTES = {
     'analyze/workflow/clear_all_steps': Route('POST', 'analyze/workflow/clear-all-steps'),
     'analyze/workflow/clear_run_state': Route('POST', 'analyze/workflow/clear-run-state'),
     'analyze/workflow/clear_steps': Route('POST', 'analyze/workflow/clear-steps'),
-    'analyze/workflow/dag': Route('GET', 'analyze/workflow/dag'),
     'analyze/workflow/is_queued': Route('GET', 'analyze/workflow/is-queued'),
     'analyze/workflow/is_running': Route('GET', 'analyze/workflow/is-running'),
     'analyze/workflow/log': Route('POST', 'analyze/workflow/log', nulls=('level',)),

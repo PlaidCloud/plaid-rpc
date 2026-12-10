@@ -335,6 +335,24 @@ def test_unroutable_call_falls_back_to_json_rpc(transport, method_path, params):
     assert json_rpc.call_args.args[3]['params'] == params
 
 
+def test_dag_has_no_rest_request_so_the_runner_gets_its_stored_layout():
+    assert rest_request('analyze/workflow/dag', {'project_id': 'p', 'workflow_id': 'w'}) is None
+
+
+def test_simple_rpc_posts_dag_to_json_rpc():
+    session = mock.MagicMock()
+    session.post.return_value.json.return_value = {'id': 1, 'ok': True, 'result': {'nodes': [], 'edges': []}}
+    with mock.patch.object(jsonrpc, '_get_session') as get_session:
+        get_session.return_value.__enter__.return_value = session
+        client = SimpleRPC('tok', uri='https://example.com/json-rpc/', verify_ssl=True)
+        assert client.analyze.workflow.dag(project_id='p', workflow_id='w') == {'nodes': [], 'edges': []}
+    session.request.assert_not_called()
+    (url,), kwargs = session.post.call_args
+    assert url == 'https://example.com/json-rpc/analyze/workflow/dag'
+    body = json.loads(kwargs['data'])
+    assert (body['method'], body['params']) == ('analyze/workflow/dag', {'project_id': 'p', 'workflow_id': 'w'})
+
+
 def test_bearer_token_and_url_of_a_routed_call():
     session = mock.MagicMock()
     session.request.return_value = mock.Mock(status_code=200, content=b'true', text='true')
