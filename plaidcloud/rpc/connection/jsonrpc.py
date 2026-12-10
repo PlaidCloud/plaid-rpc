@@ -21,7 +21,14 @@ from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.util.retry import Retry
 
-from plaidcloud.rpc.connection.rest_routes import REST_ROUTES, RouteMissing, error_body, rest_error, rest_request, route_missing
+from plaidcloud.rpc.connection.rest_routes import (
+    REST_ROUTES,
+    RouteMissing,
+    error_body,
+    rest_error,
+    rest_request,
+    route_missing,
+)
 from plaidcloud.rpc.file_helpers import private_download_folder
 from plaidcloud.rpc.orjson import unsupported_object_json_encoder
 from plaidcloud.rpc.remote.rpc_common import WARNING_CODE, RPCError, next_call_id
@@ -46,6 +53,12 @@ REST_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 # times and for this long in all, since the rate limit is per client IP and often clears within seconds.
 REST_DOWNLOAD_MAX_429_RETRIES = 3
 REST_DOWNLOAD_MAX_429_WAIT = 120
+# Any other REST call is sent again after a 429's Retry-After at most this many times, each wait at most plaid's rate
+# limiter's 60 s window (see `_waited_out_rate_limit`).
+REST_MAX_RATE_LIMIT_RETRIES = 3
+REST_MAX_RATE_LIMIT_WAIT = 60
+# plaid's rate limiter sends this on the 429 it answers before any handler runs, so a write it refused can be sent again
+RATE_LIMITED_HEADER = 'X-PlaidCloud-Rate-Limited'
 # Bounds each of a streamed download's TCP connect attempts (one per address the host resolves to) and its TLS
 # handshake. Its reads stay unbounded: download_csv sends its response headers only once its query has run.
 DOWNLOAD_CONNECT_TIMEOUT = 30
@@ -67,7 +80,8 @@ DEFAULT_POOL_MAXSIZE = 32
 
 # REST reports a failure as a 5xx where json-rpc answered 200 with an error, so retrying a 5xx would run a
 # write that failed deterministically again and again. Only GET is retried on a status, and never a 500, which is the server's own failure, and the last 5xx is
-# returned (to become an RPCError) rather than raised as a RetryError. Connection failures retry for all.
+# returned (to become an RPCError) rather than raised as a RetryError. Connection failures retry for all. A 429 is
+# left to http_rest, which waits it out within its own bound (`_RestRetry`).
 REST_RETRY = {'allowed_methods': ['GET'], 'status_forcelist': [502, 503, 504], 'raise_on_status': False}
 
 
@@ -110,7 +124,7 @@ def _build_shared_session(rest, ssl_context=None):
     session = requests.Session()
     adapter = _ContextAdapter(
         ssl_context,
-        max_retries=RPCRetry(**REST_RETRY) if rest else RPCRetry(),
+        max_retries=_RestRetry(**REST_RETRY) if rest else RPCRetry(),
         pool_connections=pool_size,
         pool_maxsize=pool_size,
     )
@@ -402,8 +416,10 @@ def http_rest(token: str | Callable[[], str] | None, uri: str, http_method: str,
         body (json-encodable object, optional): the JSON request body
         proxies (dict): Dictionary mapping protocol or protocol and hostname to the URL of the proxy.
         check_allow_transmit (callable, optional): For use in retry, callable method to see if retries are still valid to send
-        retry (bool, optional): Whether or not to use retry at all, default True. A GET is retried on 500, 502
-            and 504; a write is retried only when it could not connect. The last 5xx is raised as an RPCError
+        retry (bool, optional): Whether or not to use retry at all, default True. A GET is retried on 502, 503
+            and 504; a write is retried only when it could not connect. The last 5xx is raised as an RPCError. A
+            429 with a Retry-After is waited out and sent again, a write only when plaid's rate limiter refused
+            it (`_waited_out_rate_limit`)
         headers (dict, optional): Custom headers to send with the request
         to_file (str or path-like, optional): a path to write the response's body to as it arrives, rather
             than decode it, for a download too large to hold in memory. The body replaces whatever is at
@@ -433,19 +449,22 @@ def http_rest(token: str | Callable[[], str] | None, uri: str, http_method: str,
     if ssl_context is not None:
         sessions['ssl_context'] = ssl_context
     with _get_session(rest=True, **sessions) as session:
+        def send() -> requests.Response:
+            bearer = token() if callable(token) else token
+            return session.request(
+                http_method, urljoin(uri, REST_ROOT + path.lstrip('/')), params=params, data=data,
+                headers={**headers, 'Authorization': f'Bearer {bearer}'} if bearer else headers,
+                verify=verify_ssl, proxies=proxies, allow_redirects=False,
+                stream=to_file is not None or stream_download,
+                timeout=(DOWNLOAD_CONNECT_TIMEOUT, None) if stream_download else None,
+            )
+
         _rpc_context.check_allow_transmit = check_allow_transmit
         waited = 0
         stopped = cancel.stopped if cancel else threading.Event()
         try:
             for attempt in range(REST_DOWNLOAD_MAX_429_RETRIES + 1):
-                bearer = token() if callable(token) else token
-                response = session.request(
-                    http_method, urljoin(uri, REST_ROOT + path.lstrip('/')), params=params, data=data,
-                    headers={**headers, 'Authorization': f'Bearer {bearer}'} if bearer else headers,
-                    verify=verify_ssl, proxies=proxies, allow_redirects=False,
-                    stream=to_file is not None or stream_download,
-                    timeout=(DOWNLOAD_CONNECT_TIMEOUT, None) if stream_download else None,
-                )
+                response = send()
                 if not (stream_download and response.status_code == 429):
                     break
                 wait = _retry_after(response)
@@ -455,6 +474,8 @@ def http_rest(token: str | Callable[[], str] | None, uri: str, http_method: str,
                 waited += wait
                 if stopped.wait(wait) or (check_allow_transmit and not check_allow_transmit()):
                     raise RPCCancelledError('No more retries, RPC method has been cancelled')
+            if retry and not stream_download:
+                response = _waited_out_rate_limit(response, send, http_method, check_allow_transmit, stopped)
         finally:
             _rpc_context.check_allow_transmit = None
         if stream_download:
@@ -473,6 +494,64 @@ def _retry_after(response: requests.Response) -> float:
         return max(0.0, float(response.headers.get('Retry-After')))
     except (TypeError, ValueError):
         return 1.0
+
+
+def _waited_out_rate_limit(response: requests.Response, send: Callable[[], requests.Response], http_method: str,
+                           check_allow_transmit: Callable[[], bool] | None, stopped: threading.Event
+                           ) -> requests.Response:
+    """`response`, or the answer to its request sent again once a 429's Retry-After has passed.
+
+    A 429 is sent again at most REST_MAX_RATE_LIMIT_RETRIES times, after a Retry-After of at most
+    REST_MAX_RATE_LIMIT_WAIT seconds. plaid's rate limiter counts /rest/ calls per client address in a fixed 60 s
+    window and answers with Retry-After: 60, so one wait lands in a fresh window. Three let runners sharing one
+    address through a busy minute, and a longer stall comes back as the 429 it is.
+
+    A GET is sent again on any such 429, as reading again is safe. A write is sent again only when plaid's rate
+    limiter refused it, which it does before any handler runs, so the write cannot run twice; the limiter marks its
+    429 with RATE_LIMITED_HEADER. A REST handler can answer 429 after doing work, such as an Anaplan read into a
+    table that Anaplan throttled, so a write's 429 without the header fails at once, as does every write's 429 from
+    a plaid that does not send it yet.
+
+    A wait ends in RPCCancelledError once `check_allow_transmit`, asked every second, says no, or as soon as
+    `stopped` is set: a `cancellable_downloads` cancel, for a call made inside one.
+    """
+    for _ in range(REST_MAX_RATE_LIMIT_RETRIES):
+        wait = _rate_limit_wait(response, http_method)
+        if wait is None:
+            break
+        response.close()
+        _wait_unless_cancelled(wait, check_allow_transmit, stopped)
+        response = send()
+    return response
+
+
+def _rate_limit_wait(response: requests.Response, http_method: str) -> float | None:
+    """The seconds to wait before sending `response`'s request again, or None when it is not to be sent again."""
+    if response.status_code != 429:
+        return None
+    try:
+        wait = float(response.headers['Retry-After'])
+    except (KeyError, ValueError):
+        return None
+    if not 0 <= wait <= REST_MAX_RATE_LIMIT_WAIT:
+        return None
+    if http_method.upper() != 'GET' and RATE_LIMITED_HEADER not in response.headers:
+        return None
+    return wait
+
+
+def _wait_unless_cancelled(seconds: float, check_allow_transmit: Callable[[], bool] | None,
+                           stopped: threading.Event) -> None:
+    """Waits `seconds` a second at a time on `stopped`, raising RPCCancelledError once it is set or
+    `check_allow_transmit` says no."""
+    while True:
+        if stopped.is_set() or (check_allow_transmit and not check_allow_transmit()):
+            raise RPCCancelledError('No more retries, RPC method has been cancelled')
+        if seconds <= 0:
+            return
+        step = min(1.0, seconds)
+        stopped.wait(step)
+        seconds -= step
 
 
 def _rest_body_to_file(response: requests.Response, to_file: str | os.PathLike[str]) -> str | os.PathLike[str]:
@@ -569,6 +648,14 @@ class RPCRetry(Retry):
         if not self.allow_transmit:
             raise RPCCancelledError('No more retries, RPC method has been cancelled')
         return super().increment(*args, **kwargs)
+
+
+class _RestRetry(RPCRetry):
+    """The REST session's retry, which leaves every 429 to http_rest's `_waited_out_rate_limit`. urllib3 would
+    otherwise wait out a GET's 429 up to ten times, and never a write's."""
+
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        return status_code != 429 and super().is_retry(method, status_code, has_retry_after)
 
 
 class SimpleRPC(PlainRPCCommon):

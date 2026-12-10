@@ -209,10 +209,11 @@ class TestRateLimitedDownload:
         sent = [call.kwargs['headers']['Authorization'] for call in session.request.call_args_list]
         assert sent == ['Bearer tok-1', 'Bearer tok-2']
 
-    def test_other_requests_are_never_retried_on_a_429(self, sleep):
-        session = _session(_json_response(429, {'detail': 'slow down'}, {'Retry-After': '1'}))
+    def test_a_handlers_429_on_another_request_is_not_retried(self, sleep):
+        session = _session(_json_response(429, {'detail': 'slow down', 'type': 'UpstreamRateLimitedError'},
+                                          {'Retry-After': '1'}))
         with _patch_session(session), pytest.raises(RPCError):
-            SimpleRPC('tok', uri=URI).analyze.table.exists(project_id='p', table_id='t')
+            SimpleRPC('tok', uri=URI).analyze.table.touch(project_id='p', table_id='t')
         assert session.request.call_count == 1
         sleep.assert_not_called()
 
