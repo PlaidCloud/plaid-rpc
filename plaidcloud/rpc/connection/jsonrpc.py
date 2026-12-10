@@ -353,7 +353,7 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
                     response.raise_for_status()
                     return response.json()
                 except Exception:
-                    print(f'Exception for method {json_data.get("method")}')
+                    _print_failure(json_data.get('method'))
                     raise
         with _get_session(shared=True, **tls) as session:
             _rpc_context.check_allow_transmit = check_allow_transmit
@@ -363,7 +363,7 @@ def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: 
                 response.raise_for_status()
                 return response.json()
             except Exception:
-                print(f'Exception for method {json_data.get("method")}')
+                _print_failure(json_data.get('method'))
                 raise
             finally:
                 _rpc_context.check_allow_transmit = None
@@ -387,6 +387,8 @@ def _send_without_waiting(method: str | None, send: Callable[[], Any],
 
     The thread is joined at interpreter exit, as concurrent.futures does, so a short-lived process still sends what
     it queued. A call made once the interpreter is shutting down is sent at once instead, on the caller's thread.
+    A send waits for its answer with no timeout, as every RPC does, so a call whose answer never comes holds the calls
+    queued behind it, and the process's exit.
     """
     cancel = getattr(_rpc_context, 'download_cancel', None)
     try:
@@ -398,14 +400,35 @@ def _send_without_waiting(method: str | None, send: Callable[[], Any],
 
 def _send_unless_stopped(method: str | None, send: Callable[[], Any], check_allow_transmit: Callable[[], bool] | None,
                          cancel: DownloadCancel | None) -> None:
-    """Runs `send`, printing and swallowing its failure, unless `check_allow_transmit` says no."""
-    if check_allow_transmit and not check_allow_transmit():
-        return
+    """Runs `send` unless `check_allow_transmit` says no, printing its failure, or the check's, once and swallowing it."""
+    sending = getattr(_rpc_context, 'sending_fire_and_forget', False)
+    _rpc_context.sending_fire_and_forget = True
     try:
+        if check_allow_transmit and not check_allow_transmit():
+            return
         with cancellable_downloads(cancel) if cancel else contextlib.nullcontext():
             send()
     except Exception:  # noqa: BLE001
         print(f'Exception for method {method}')
+    finally:
+        _rpc_context.sending_fire_and_forget = sending
+
+
+def _print_failure(method: str | None) -> None:
+    """Prints that a call to `method` failed, unless the fire-and-forget sender is sending it, as the sender prints
+    each failure itself."""
+    if not getattr(_rpc_context, 'sending_fire_and_forget', False):
+        print(f'Exception for method {method}')
+
+
+def _snapshot(*values: Any) -> tuple:
+    """`values` deep-copied, so what a fire-and-forget call sends stays as it was when the call was made, whatever its
+    caller changes afterwards. As given when they cannot be copied: the JSON encoder takes nothing deepcopy refuses,
+    so their send fails and is printed."""
+    try:
+        return copy.deepcopy(values)
+    except (TypeError, copy.Error):
+        return values
 
 
 def _fire_and_forget_executor() -> ThreadPoolExecutor:
@@ -746,8 +769,6 @@ class SimpleRPC(PlainRPCCommon):
         self.__auth_token = token
 
         def call_rpc(method_path: str, params: dict, fire_and_forget: bool = False) -> Any:
-            if fire_and_forget:
-                params = copy.deepcopy(params)
             request = rest_request(method_path, params)
             if request is None and rest_only:
                 if method_path in REST_ROUTES:
@@ -755,7 +776,7 @@ class SimpleRPC(PlainRPCCommon):
                 raise RPCError(f'{method_path} is not available on this server', code=-32601)
             if not fire_and_forget or method_path in STREAM_ENDPOINTS or (request is not None and request.stream):
                 return send(method_path, params, request)
-            _send_without_waiting(method_path, functools.partial(send, method_path, params, request),
+            _send_without_waiting(method_path, functools.partial(send, method_path, *_snapshot(params, request)),
                                   check_allow_transmit)
             return None
 

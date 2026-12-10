@@ -190,7 +190,14 @@ def test_a_fire_and_forget_failure_is_printed_and_swallowed(server, rpc, capsys,
     assert call(rpc) is None
     sent_what_was_queued()
     assert len(server.seen) == 1
-    assert f'Exception for method {method}' in capsys.readouterr().out
+    assert capsys.readouterr().out == f'Exception for method {method}\n'
+
+
+def test_arguments_that_cannot_be_copied_fail_on_the_sender_not_the_caller(server, rpc, capsys):
+    assert rpc.analyze.example.notify(lock=threading.Lock(), fire_and_forget=True) is None
+    sent_what_was_queued()
+    assert server.seen == []
+    assert capsys.readouterr().out == 'Exception for method analyze/example/notify\n'
 
 
 def test_fire_and_forget_calls_reach_plaid_in_the_order_they_were_made(server, rpc):

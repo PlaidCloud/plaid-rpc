@@ -481,6 +481,22 @@ class TestSendWithoutWaiting:
         self.sent_what_was_queued()
         assert capsys.readouterr().out == 'Exception for method analyze/workflow/log\n'
 
+    def test_a_failing_stop_check_is_printed_and_nothing_is_sent(self, capsys):
+        def check_that_fails():
+            raise RuntimeError('workflow store unreachable')
+
+        sent = []
+        jsonrpc._send_without_waiting('m', lambda: sent.append(1), check_that_fails)
+        self.sent_what_was_queued()
+        assert sent == []
+        assert capsys.readouterr().out == 'Exception for method m\n'
+
+    def test_http_json_rpc_leaves_printing_a_failure_to_the_sender_only_while_it_sends(self, capsys):
+        jsonrpc._print_failure('m')
+        jsonrpc._send_without_waiting('n', lambda: jsonrpc._print_failure('n'), None)
+        self.sent_what_was_queued()
+        assert capsys.readouterr().out == 'Exception for method m\n'
+
     def test_the_callers_download_cancel_reaches_the_sender(self):
         cancel = DownloadCancel()
         seen = []
