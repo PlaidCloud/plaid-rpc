@@ -104,6 +104,7 @@ REST_ROUTES = {
     'analyze/connection/get_config': Route('POST', 'analyze/connection/config', nulls=('environment_id',)),
     'analyze/dimension/dimension': Route('GET', 'analyze/dimension/dimension'),
     'analyze/dimension/dimensions': Route('GET', 'analyze/dimension/dimensions'),
+    'analyze/dimension/get_aliases': Route('GET', 'analyze/dimension/aliases'),
     'analyze/dimension/get_all_aliases': Route('GET', 'analyze/dimension/all-aliases'),
     'analyze/dimension/get_alt_hierarchies': Route('GET', 'analyze/dimension/alt-hierarchies'),
     'analyze/dimension/get_children_flattened': Route('POST', 'analyze/dimension/children-flattened', nulls=('hierarchy',)),
