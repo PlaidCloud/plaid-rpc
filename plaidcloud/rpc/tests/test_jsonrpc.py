@@ -473,6 +473,30 @@ class TestSendWithoutWaiting:
         assert threads[0] is not threading.current_thread()
         assert threads[0].name.startswith('plaidcloud-rpc-fire-and-forget')
 
+    @pytest.mark.parametrize('rest, retry_type, allowed_methods', [
+        (False, RPCRetry, ['GET', 'POST', 'PUT', 'DELETE']),
+        (True, jsonrpc._RestRetry, ['GET']),
+    ], ids=['json-rpc', 'rest'])
+    def test_a_call_goes_on_a_session_of_its_own_with_the_shared_retry(self, monkeypatch, rest, retry_type,
+                                                                        allowed_methods):
+        monkeypatch.setattr(jsonrpc, '_shared_session', None)
+        monkeypatch.setattr(jsonrpc, '_shared_rest_session', None)
+        sessions = []
+
+        def send():
+            with _get_session(shared=True, rest=rest) as session:
+                session.close = mock.Mock(wraps=session.close)
+                sessions.append(session)
+
+        jsonrpc._send_without_waiting('m', send, None)
+        self.sent_what_was_queued()
+        (session,) = sessions
+        retry = session.get_adapter('https://x').max_retries
+        assert (type(retry), retry.allowed_methods) == (retry_type, allowed_methods)
+        session.close.assert_called_once()
+        assert jsonrpc._shared_session is None
+        assert jsonrpc._shared_rest_session is None
+
     def test_a_failure_is_printed_and_swallowed(self, capsys):
         def fail():
             raise RPCError('refused', code=-1)

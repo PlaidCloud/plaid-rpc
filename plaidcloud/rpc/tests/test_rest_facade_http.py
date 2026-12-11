@@ -259,6 +259,7 @@ def test_a_call_without_fire_and_forget_is_answered_on_the_callers_thread(server
     server.answer = lambda *_: JSON_RPC_OK
     assert rpc.analyze.example.answer() == 'rpc'
     assert jsonrpc._fire_and_forget_sender is None
+    assert jsonrpc._shared_session is not None
 
 
 def test_a_rest_only_fire_and_forget_call_with_no_route_still_raises(server):
@@ -306,7 +307,6 @@ def test_a_forked_child_sends_on_a_sender_of_its_own(server):
     if pid == 0:
         code = 1
         try:
-            jsonrpc._shared_session = None
             rpc.analyze.example.child(fire_and_forget=True)
             sent_what_was_queued()
             code = 0
@@ -332,6 +332,15 @@ def test_a_missing_route_falls_back_for_fire_and_forget(server, rpc):
     rpc.analyze.workflow.log(project_id='p', workflow_id='w', message='m', fire_and_forget=True)
     sent_what_was_queued()
     assert server.paths() == ['/rest/v1/analyze/workflow/log', '/analyze/workflow/log']
+
+
+def test_a_fire_and_forget_call_leaves_the_shared_sessions_alone(server, rpc):
+    server.answer = lambda verb, path, _: (404, {'detail': 'Not Found'}) if path.startswith('/rest/v1/') else JSON_RPC_OK
+    rpc.analyze.workflow.log(project_id='p', workflow_id='w', message='m', fire_and_forget=True)
+    sent_what_was_queued()
+    assert len(server.seen) == 2
+    assert jsonrpc._shared_rest_session is None
+    assert jsonrpc._shared_session is None
 
 
 @pytest.mark.parametrize('body', [

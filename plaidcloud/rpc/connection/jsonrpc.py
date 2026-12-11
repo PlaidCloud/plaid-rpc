@@ -99,8 +99,8 @@ def _pool_maxsize():
 
 
 def _get_shared_session(rest=False, ssl_context=None):
-    """Lazily build a module-level requests.Session for standard (non-streaming) RPC and REST calls,
-    fire-and-forget ones included. Reusing one session amortises TCP+TLS handshakes across calls.
+    """Lazily build a module-level requests.Session for standard (non-streaming, non-fire-and-forget)
+    RPC and REST calls. Reusing one session amortises TCP+TLS handshakes across calls.
 
     The mounted adapter holds a single RPCRetry that reads check_allow_transmit from the
     thread-local _rpc_context, so per-call cancellation still works on the shared session.
@@ -130,13 +130,18 @@ def _build_shared_session(rest, ssl_context=None):
     session = requests.Session()
     adapter = _ContextAdapter(
         ssl_context,
-        max_retries=_RestRetry(**REST_RETRY) if rest else RPCRetry(),
+        max_retries=_shared_retry(rest),
         pool_connections=pool_size,
         pool_maxsize=pool_size,
     )
     session.mount('http://', adapter)
     session.mount('https://', adapter)
     return session
+
+
+def _shared_retry(rest: bool) -> Retry:
+    """The shared session's retry: RPCRetry for an RPC call, REST_RETRY for a REST one."""
+    return _RestRetry(**REST_RETRY) if rest else RPCRetry()
 
 
 class DownloadCancel:
@@ -262,6 +267,8 @@ def _get_session(*, shared: bool = False, retry_obj: Retry | int = 0,
     - shared=True: yield the lazily-built module-level Session. `retry_obj` is ignored;
       the shared session has its own RPCRetry that honours per-call
       cancellation via the thread-local. NOT closed on exit — it is reused across calls.
+      A fire-and-forget send gets a fresh Session with the shared session's retry instead, so it goes on a
+      connection of its own.
     - default: yield a fresh requests.Session with `retry_obj` on its adapter.
     - cancel: a DownloadCancel whose cancel() shuts down this session's connections.
     - ssl_context: the TLS context for this session's connections, instead of the default.
@@ -269,9 +276,11 @@ def _get_session(*, shared: bool = False, retry_obj: Retry | int = 0,
 
     Fresh sessions are closed on context exit.
     """
-    if shared:
+    if shared and not _sending_fire_and_forget():
         yield _get_shared_session(rest=rest, ssl_context=ssl_context)
         return
+    if shared:
+        retry_obj = _shared_retry(rest)
     session = requests.Session()
     try:
         adapter = (_CancellableAdapter(cancel, ssl_context=ssl_context, max_retries=retry_obj) if cancel
@@ -383,7 +392,8 @@ def _send_without_waiting(method: str | None, send: Callable[[], Any],
     the calls queued behind it but never the caller. `send` runs in a copy of the caller's contextvars (its
     OpenTelemetry trace among them) and under the caller's `cancellable_downloads` cancel, if any. A call whose
     `check_allow_transmit` says no by the time its turn comes is dropped unsent, and a failure is printed and
-    swallowed.
+    swallowed. Each call goes on a connection of its own, opened for it and closed once it is answered
+    (`_get_session`), never on the shared session the process's other calls use.
 
     The thread is joined at interpreter exit, as concurrent.futures does, so a short-lived process still sends what
     it queued. A call made once the interpreter is shutting down is sent at once instead, on the caller's thread.
@@ -401,7 +411,7 @@ def _send_without_waiting(method: str | None, send: Callable[[], Any],
 def _send_unless_stopped(method: str | None, send: Callable[[], Any], check_allow_transmit: Callable[[], bool] | None,
                          cancel: DownloadCancel | None) -> None:
     """Runs `send` unless `check_allow_transmit` says no, printing its failure, or the check's, once and swallowing it."""
-    sending = getattr(_rpc_context, 'sending_fire_and_forget', False)
+    sending = _sending_fire_and_forget()
     _rpc_context.sending_fire_and_forget = True
     try:
         if check_allow_transmit and not check_allow_transmit():
@@ -417,8 +427,13 @@ def _send_unless_stopped(method: str | None, send: Callable[[], Any], check_allo
 def _print_failure(method: str | None) -> None:
     """Prints that a call to `method` failed, unless the fire-and-forget sender is sending it, as the sender prints
     each failure itself."""
-    if not getattr(_rpc_context, 'sending_fire_and_forget', False):
+    if not _sending_fire_and_forget():
         print(f'Exception for method {method}')
+
+
+def _sending_fire_and_forget() -> bool:
+    """Whether this thread is sending a fire-and-forget call (`_send_unless_stopped`)."""
+    return getattr(_rpc_context, 'sending_fire_and_forget', False)
 
 
 def _snapshot(*values: Any) -> tuple:
