@@ -491,11 +491,19 @@ class TestSendWithoutWaiting:
         jsonrpc._send_without_waiting('m', send, None)
         self.sent_what_was_queued()
         (session,) = sessions
-        retry = session.get_adapter('https://x').max_retries
-        assert (type(retry), retry.allowed_methods) == (retry_type, allowed_methods)
+        adapter = session.get_adapter('https://x')
+        retry = adapter.max_retries
+        assert isinstance(adapter, jsonrpc._FireAndForgetAdapter)
+        assert (type(retry), retry.allowed_methods, retry.read) == (retry_type, allowed_methods, False)
         session.close.assert_called_once()
         assert jsonrpc._shared_session is None
         assert jsonrpc._shared_rest_session is None
+
+    @pytest.mark.parametrize('given, waited', [(None, jsonrpc.FIRE_AND_FORGET_TIMEOUT), ((1, 2), (1, 2))])
+    def test_a_request_waits_its_own_timeout_or_else_the_fire_and_forget_one(self, given, waited):
+        with mock.patch.object(requests.adapters.HTTPAdapter, 'send', autospec=True) as send:
+            jsonrpc._FireAndForgetAdapter().send(mock.sentinel.request, timeout=given)
+        assert send.call_args.kwargs['timeout'] == waited
 
     def test_a_failure_is_printed_and_swallowed(self, capsys):
         def fail():

@@ -193,6 +193,25 @@ def test_a_fire_and_forget_failure_is_printed_and_swallowed(server, rpc, capsys,
     assert capsys.readouterr().out == f'Exception for method {method}\n'
 
 
+@pytest.mark.parametrize('call, path, method', [
+    (skip_step, '/rest/v1/analyze/workflow/step-state', 'analyze/workflow/set_step_state'),
+    (lambda rpc: rpc.analyze.example.notify(fire_and_forget=True), '/analyze/example/notify', 'analyze/example/notify'),
+], ids=['routed', 'json-rpc'])
+def test_an_answer_that_never_comes_is_given_up_and_not_sent_again(server, rpc, capsys, monkeypatch, call, path,
+                                                                   method):
+    monkeypatch.setattr(jsonrpc, 'FIRE_AND_FORGET_TIMEOUT', (5, 0.2))
+    held, release, _ = held_until_released(200, None)
+    server.answer = lambda verb, sent_to, body: JSON_RPC_OK if sent_to.endswith('/after') else held(verb, sent_to, body)
+    try:
+        call(rpc)
+        rpc.analyze.example.after(fire_and_forget=True)
+        sent_what_was_queued()
+    finally:
+        release.set()
+    assert server.paths() == [path, '/analyze/example/after']
+    assert capsys.readouterr().out == f'Exception for method {method}\n'
+
+
 def test_arguments_that_cannot_be_copied_fail_on_the_sender_not_the_caller(server, rpc, capsys):
     assert rpc.analyze.example.notify(lock=threading.Lock(), fire_and_forget=True) is None
     sent_what_was_queued()

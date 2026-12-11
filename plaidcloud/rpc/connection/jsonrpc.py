@@ -65,6 +65,9 @@ RATE_LIMITED_HEADER = 'X-PlaidCloud-Rate-Limited'
 # Bounds each of a streamed download's TCP connect attempts (one per address the host resolves to) and its TLS
 # handshake. Its reads stay unbounded: download_csv sends its response headers only once its query has run.
 DOWNLOAD_CONNECT_TIMEOUT = 30
+# Bounds a fire-and-forget send's connect attempts and each wait for its answer to arrive, so a call whose answer never
+# comes is given up rather than left holding the calls queued behind it, and the process's exit.
+FIRE_AND_FORGET_TIMEOUT = (DOWNLOAD_CONNECT_TIMEOUT, 60)
 
 _rpc_context = threading.local()
 _shared_session = None
@@ -224,6 +227,20 @@ class _ContextAdapter(HTTPAdapter):
         return super().proxy_manager_for(*args, **kwargs)
 
 
+class _FireAndForgetAdapter(_ContextAdapter):
+    """The adapter of a fire-and-forget send's session of its own. A request waits FIRE_AND_FORGET_TIMEOUT at most,
+    unless it brings a timeout of its own, and one whose answer times out or is cut off is not sent again, as plaid may
+    have run it."""
+
+    def __init__(self, ssl_context: ssl.SSLContext | None = None, max_retries: Retry | int = 0) -> None:
+        super().__init__(ssl_context, max_retries=Retry.from_int(max_retries).new(read=False))
+
+    def send(self, request: requests.PreparedRequest, stream: bool = False, timeout: Any = None,
+             **kwargs: Any) -> requests.Response:
+        return super().send(request, stream=stream, timeout=FIRE_AND_FORGET_TIMEOUT if timeout is None else timeout,
+                            **kwargs)
+
+
 class _CancellableAdapter(_ContextAdapter):
     """Records each connection's socket with a DownloadCancel as it connects."""
 
@@ -269,6 +286,8 @@ def _get_session(*, shared: bool = False, retry_obj: Retry | int = 0,
       cancellation via the thread-local. NOT closed on exit — it is reused across calls.
       A fire-and-forget send gets a fresh Session with the shared session's retry instead, so it goes on a
       connection of its own.
+    - a fresh Session for a fire-and-forget send waits FIRE_AND_FORGET_TIMEOUT at most and never retries a read
+      (`_FireAndForgetAdapter`).
     - default: yield a fresh requests.Session with `retry_obj` on its adapter.
     - cancel: a DownloadCancel whose cancel() shuts down this session's connections.
     - ssl_context: the TLS context for this session's connections, instead of the default.
@@ -283,13 +302,22 @@ def _get_session(*, shared: bool = False, retry_obj: Retry | int = 0,
         retry_obj = _shared_retry(rest)
     session = requests.Session()
     try:
-        adapter = (_CancellableAdapter(cancel, ssl_context=ssl_context, max_retries=retry_obj) if cancel
-                   else _ContextAdapter(ssl_context, max_retries=retry_obj))
+        adapter = _fresh_adapter(retry_obj, cancel, ssl_context)
         session.mount('http://', adapter)
         session.mount('https://', adapter)
         yield session
     finally:
         session.close()
+
+
+def _fresh_adapter(retry_obj: Retry | int, cancel: DownloadCancel | None,
+                   ssl_context: ssl.SSLContext | None) -> HTTPAdapter:
+    """A fresh session's adapter: one `cancel` can end, one bounded for a fire-and-forget send, or a plain one."""
+    if cancel:
+        return _CancellableAdapter(cancel, ssl_context=ssl_context, max_retries=retry_obj)
+    if _sending_fire_and_forget():
+        return _FireAndForgetAdapter(ssl_context, max_retries=retry_obj)
+    return _ContextAdapter(ssl_context, max_retries=retry_obj)
 
 
 def http_json_rpc(token: str | None = None, uri: str | None = None, verify_ssl: bool | None = None,
@@ -397,8 +425,9 @@ def _send_without_waiting(method: str | None, send: Callable[[], Any],
 
     The thread is joined at interpreter exit, as concurrent.futures does, so a short-lived process still sends what
     it queued. A call made once the interpreter is shutting down is sent at once instead, on the caller's thread.
-    A send waits for its answer with no timeout, as every RPC does, so a call whose answer never comes holds the calls
-    queued behind it, and the process's exit.
+    A send gives up on an answer that hasn't come within FIRE_AND_FORGET_TIMEOUT, and is printed as failed, so a call
+    whose answer never comes holds the calls queued behind it, and the process's exit, only that long. It is not sent
+    again, as plaid may have run it.
     """
     cancel = getattr(_rpc_context, 'download_cancel', None)
     try:
@@ -767,8 +796,9 @@ class SimpleRPC(PlainRPCCommon):
 
     A call with `fire_and_forget=True` returns None at once: a copy of its arguments is sent on the fire-and-forget
     thread (`_send_without_waiting`), over REST or /json-rpc as it would be sent otherwise, and its failure is
-    printed rather than raised. A rest_only call that cannot go over REST still raises, as nothing needs sending to
-    know it. A download is sent at once all the same, as its result is the file it writes.
+    printed rather than raised. A send whose answer hasn't come within FIRE_AND_FORGET_TIMEOUT fails without being sent
+    again, so plaid may or may not have run it. A rest_only call that cannot go over REST still raises, as nothing
+    needs sending to know it. A download is sent at once all the same, as its result is the file it writes.
     """
     call_rest = None
 
