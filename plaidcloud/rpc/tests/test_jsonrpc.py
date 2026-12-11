@@ -544,6 +544,27 @@ class TestSendWithoutWaiting:
         jsonrpc._send_without_waiting('m', lambda: threads.append(threading.current_thread()), None)
         assert threads == [threading.current_thread()]
 
+    def test_a_call_made_once_the_sender_is_shut_down_waits_for_the_calls_queued_before_it(self):
+        release = threading.Event()
+        sent = []
+        jsonrpc._send_without_waiting('a', lambda: (release.wait(5), sent.append('a')), None)
+        jsonrpc._fire_and_forget_executor().shutdown(wait=False)
+        threading.Timer(0.2, release.set).start()
+        jsonrpc._send_without_waiting('b', lambda: sent.append('b'), None)
+        assert sent == ['a', 'b']
+
+    def test_a_call_the_sender_makes_once_shut_down_is_sent_without_waiting_for_itself(self):
+        sent = []
+
+        def send_a():
+            jsonrpc._fire_and_forget_executor().shutdown(wait=False)
+            jsonrpc._send_without_waiting('b', lambda: sent.append('b'), None)
+            sent.append('a')
+
+        jsonrpc._send_without_waiting('a', send_a, None)
+        jsonrpc._fire_and_forget_executor().shutdown(wait=True)
+        assert sent == ['b', 'a']
+
     def test_a_call_sent_on_the_callers_thread_keeps_the_callers_download_cancel(self):
         jsonrpc._fire_and_forget_executor().shutdown()
         cancel = DownloadCancel()

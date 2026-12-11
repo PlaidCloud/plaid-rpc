@@ -428,17 +428,30 @@ def _send_without_waiting(method: str | None, send: Callable[[], Any],
     (`_get_session`), never on the shared session the process's other calls use.
 
     The thread is joined at interpreter exit, as concurrent.futures does, so a short-lived process still sends what
-    it queued. A call made once the interpreter is shutting down is sent at once instead, on the caller's thread.
+    it queued. A call made once the interpreter is shutting down is sent on the caller's thread instead, once the
+    calls queued before it have been sent (`_wait_for_the_calls_queued_before_shutdown`).
     A send gives up on an answer that hasn't come within FIRE_AND_FORGET_TIMEOUT, and is printed as failed, so a call
     whose answer never comes holds the calls queued behind it, and the process's exit, only that long. It is not sent
     again, as plaid may have run it.
     """
     queued = functools.partial(_send_unless_stopped, method, send, check_allow_transmit,
                                getattr(_rpc_context, 'download_cancel', None))
+    sender = _fire_and_forget_executor()
     try:
-        _fire_and_forget_executor().submit(contextvars.copy_context().run, queued)
+        sender.submit(contextvars.copy_context().run, queued)
     except RuntimeError:
+        _wait_for_the_calls_queued_before_shutdown(sender)
         queued()
+
+
+def _wait_for_the_calls_queued_before_shutdown(sender: ThreadPoolExecutor) -> None:
+    """Waits until `sender` has sent every call queued before its shutdown, so a call made since never overtakes them.
+
+    The interpreter's exit shuts the sender down and then waits for it while other threads still run, so a call one of
+    them makes in that time would otherwise reach plaid before the calls still queued. A call the sender thread makes
+    while it sends one, such as from a token callable, is sent at once, as the thread cannot wait for itself."""
+    if not _sending_fire_and_forget():
+        sender.shutdown(wait=True)
 
 
 def _send_unless_stopped(method: str | None, send: Callable[[], Any], check_allow_transmit: Callable[[], bool] | None,

@@ -316,6 +316,30 @@ def test_a_process_that_exits_still_sends_what_it_queued(server):
     assert server.paths() == ['/analyze/example/first', '/analyze/example/second']
 
 
+def test_a_call_made_while_the_process_exits_goes_after_the_calls_still_queued(server):
+    def answer(verb, path, body):
+        if path.endswith('/first'):
+            time.sleep(0.5)
+        return JSON_RPC_OK
+
+    server.answer = answer
+    script = ('import sys, threading, time\n'
+              'import concurrent.futures.thread as futures_thread\n'
+              'from plaidcloud.rpc.connection.jsonrpc import SimpleRPC\n'
+              'rpc = SimpleRPC("tok", uri=sys.argv[1])\n'
+              'def late():\n'
+              '    while not futures_thread._shutdown:\n'
+              '        time.sleep(0.01)\n'
+              '    rpc.analyze.example.late(fire_and_forget=True)\n'
+              'threading.Thread(target=late).start()\n'
+              'rpc.analyze.example.first(fire_and_forget=True)\n'
+              'rpc.analyze.example.second(fire_and_forget=True)\n')
+    done = subprocess.run([sys.executable, '-c', script, server.uri], capture_output=True, text=True, timeout=60,
+                          cwd=pathlib.Path(jsonrpc.__file__).resolve().parents[3], check=False)
+    assert done.returncode == 0, done.stderr
+    assert server.paths() == ['/analyze/example/first', '/analyze/example/second', '/analyze/example/late']
+
+
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='needs fork')
 @pytest.mark.skipif(sys.platform == 'darwin',
                     reason="macOS aborts a forked child of a threaded process once requests looks up the system's proxies")
