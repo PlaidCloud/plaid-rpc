@@ -544,6 +544,15 @@ class TestSendWithoutWaiting:
         jsonrpc._send_without_waiting('m', lambda: threads.append(threading.current_thread()), None)
         assert threads == [threading.current_thread()]
 
+    def test_a_call_sent_on_the_callers_thread_keeps_the_callers_download_cancel(self):
+        jsonrpc._fire_and_forget_executor().shutdown()
+        cancel = DownloadCancel()
+        seen = []
+        with cancellable_downloads(cancel):
+            jsonrpc._send_without_waiting('m', lambda: seen.append(_rpc_context.download_cancel), None)
+            seen.append(_rpc_context.download_cancel)
+        assert seen == [cancel, cancel]
+
     def test_a_forked_child_builds_a_sender_of_its_own(self):
         parents = jsonrpc._fire_and_forget_executor()
         jsonrpc._forget_the_parents_executor()
@@ -1105,6 +1114,15 @@ def test_cancel_unblocks_a_download_stalled_before_headers(scheme):
         assert isinstance(outcome[0], requests.exceptions.ConnectionError)
     finally:
         close()
+
+
+def test_a_block_inside_another_hands_the_outer_cancel_back_when_it_ends():
+    outer, inner = DownloadCancel(), DownloadCancel()
+    with cancellable_downloads(outer):
+        with cancellable_downloads(inner):
+            assert _rpc_context.download_cancel is inner
+        assert _rpc_context.download_cancel is outer
+    assert _rpc_context.download_cancel is None
 
 
 def test_cancelling_before_the_connection_exists_still_ends_the_download():

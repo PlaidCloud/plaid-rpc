@@ -317,6 +317,8 @@ def test_a_process_that_exits_still_sends_what_it_queued(server):
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='needs fork')
+@pytest.mark.skipif(sys.platform == 'darwin',
+                    reason="macOS aborts a forked child of a threaded process once requests looks up the system's proxies")
 def test_a_forked_child_sends_on_a_sender_of_its_own(server):
     server.answer = lambda *_: JSON_RPC_OK
     rpc = SimpleRPC('tok', uri=server.uri)

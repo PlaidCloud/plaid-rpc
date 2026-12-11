@@ -185,12 +185,13 @@ class DownloadCancel:
 @contextlib.contextmanager
 def cancellable_downloads(cancel: DownloadCancel) -> Iterator[None]:
     """Streamed downloads (download_csv and its siblings) made on this thread inside the block can be
-    ended with `cancel.cancel()`."""
+    ended with `cancel.cancel()`. Once the block ends, the cancel in force before it is in force again."""
+    enclosing = getattr(_rpc_context, 'download_cancel', None)
     _rpc_context.download_cancel = cancel
     try:
         yield
     finally:
-        _rpc_context.download_cancel = None
+        _rpc_context.download_cancel = enclosing
 
 
 _os_trust_context = None
@@ -312,7 +313,10 @@ def _get_session(*, shared: bool = False, retry_obj: Retry | int = 0,
 
 def _fresh_adapter(retry_obj: Retry | int, cancel: DownloadCancel | None,
                    ssl_context: ssl.SSLContext | None) -> HTTPAdapter:
-    """A fresh session's adapter: one `cancel` can end, one bounded for a fire-and-forget send, or a plain one."""
+    """A fresh session's adapter: one `cancel` can end, one bounded for a fire-and-forget send, or a plain one.
+
+    Only a streamed download brings a `cancel`, and one is sent at once rather than queued, so no fire-and-forget send
+    has one."""
     if cancel:
         return _CancellableAdapter(cancel, ssl_context=ssl_context, max_retries=retry_obj)
     if _sending_fire_and_forget():
@@ -429,12 +433,12 @@ def _send_without_waiting(method: str | None, send: Callable[[], Any],
     whose answer never comes holds the calls queued behind it, and the process's exit, only that long. It is not sent
     again, as plaid may have run it.
     """
-    cancel = getattr(_rpc_context, 'download_cancel', None)
+    queued = functools.partial(_send_unless_stopped, method, send, check_allow_transmit,
+                               getattr(_rpc_context, 'download_cancel', None))
     try:
-        _fire_and_forget_executor().submit(
-            contextvars.copy_context().run, _send_unless_stopped, method, send, check_allow_transmit, cancel)
+        _fire_and_forget_executor().submit(contextvars.copy_context().run, queued)
     except RuntimeError:
-        _send_unless_stopped(method, send, check_allow_transmit, None)
+        queued()
 
 
 def _send_unless_stopped(method: str | None, send: Callable[[], Any], check_allow_transmit: Callable[[], bool] | None,
