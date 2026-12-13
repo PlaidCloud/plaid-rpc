@@ -68,6 +68,15 @@ class TestApplyVariables:
     def test_a_variable_named_zero_is_substituted(self):
         assert apply_variables('{0}', {'0': 'x'}) == 'x'
 
+    @pytest.mark.parametrize('strict', [True, False])
+    def test_a_regex_quantifier_is_left_as_written(self, strict):
+        message = "regexp_match(x, '[0-9]{3}-[a-z]{2,5}[A-Z]{,4}.{1,}') + '{a}'"
+        assert apply_variables(message, {'a': 'v'}, strict=strict) == \
+            "regexp_match(x, '[0-9]{3}-[a-z]{2,5}[A-Z]{,4}.{1,}') + 'v'"
+
+    def test_a_quantifier_shaped_name_that_is_a_variable_is_still_substituted(self):
+        assert apply_variables('{3}', {'3': 'x'}) == 'x'
+
     def test_plain_value_types_are_substituted(self):
         when = datetime.date(2026, 12, 2)
         key = uuid.UUID(int=1)
