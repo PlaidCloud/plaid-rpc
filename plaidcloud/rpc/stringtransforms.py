@@ -23,6 +23,9 @@ __maintainer__ = "Paul Morel"
 __email__ = "paul.morel@tartansolutions.com"
 
 
+_QUANTIFIER = re.compile(r'\d+(,\d*)?|,\d+')
+
+
 class VariableSubstitutionError(Exception):
     """A template that names an undefined variable, or cannot be parsed.
 
@@ -141,6 +144,11 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
     # A bare {} (no name, spec or conversion) is a position token: it is dropped, never substituted. Matching the
     # parsed field rather than the text keeps an escaped {{}} (a literal "{}") intact.
     parsed = [(literal, None if (name, spec, conversion) == ('', '', None) else name, spec, conversion)
+              for literal, name, spec, conversion in parsed]
+    # A regex quantifier ({3}, {2,5}, {,4}) that names no variable is text: written back as it stands.
+    parsed = [(literal + f'{{{name}}}', None, '', None)
+              if name is not None and not spec and conversion is None and name not in variables
+              and _QUANTIFIER.fullmatch(name) else (literal, name, spec, conversion)
               for literal, name, spec, conversion in parsed]
     fields = [col for col in parsed if col[1] is not None]
 
