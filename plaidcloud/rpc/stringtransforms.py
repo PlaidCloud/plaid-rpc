@@ -125,6 +125,9 @@ def apply_variables(message: str | None, variables: dict[str, Any] | None = None
         message (str): message with variables to be inserted.
         variables (dict): variables to use for replacement
         strict (bool): If true, error on missing keys. If false, replace missing keys with empty string.
+            Either way, a field named like a regex quantifier ({3}, {2,5}, {,4}) is left as written rather than reported
+            as an undefined variable, but only when variables has no such name and the field has no format spec and no
+            conversion ({3:>5} and {3!r} are still fields). If variables has that name, it is substituted.
         nonstrict_error_handler (function(str)): function to handle a warning in the case of missing keys. Should take an error_message as an argument.
 
     Returns:
