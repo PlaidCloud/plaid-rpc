@@ -6,6 +6,7 @@ from unittest import mock
 
 import jwt
 import pytest
+import requests
 
 from plaidcloud.rpc.create_oauth_token import (
     token_is_expired,
@@ -85,6 +86,74 @@ class TestCreateOauthToken:
         assert result == {'access_token': 'token'}
         call_kwargs = mock_session.post.call_args
         assert call_kwargs[1]['data']['username'] == 'user'
+
+    @staticmethod
+    def _stub_token_response(mock_session_cls, status, body=None):
+        response = mock.MagicMock(status_code=status)
+        response.json.return_value = body
+        response.raise_for_status.side_effect = requests.HTTPError(response=response)
+        session = mock_session_cls.return_value
+        session.__enter__.return_value = session
+        session.post.return_value = response
+        return response
+
+    @mock.patch('plaidcloud.rpc.create_oauth_token.requests.Session')
+    def test_password_grant_refused_names_client_credentials(self, mock_session_cls):
+        response = self._stub_token_response(mock_session_cls, 400, {
+            'error': 'unauthorized_client',
+            'error_description': 'Client not allowed for direct access grants',
+        })
+        with pytest.raises(requests.HTTPError, match='client_credentials') as exc:
+            create_oauth_token('password', 'client_id', 'secret', username='user', password='pass', retry=False)
+        assert 'Client not allowed for direct access grants' in str(exc.value)
+        assert exc.value.response is response
+
+    @mock.patch('plaidcloud.rpc.create_oauth_token.requests.Session')
+    def test_password_grant_refused_without_description(self, mock_session_cls):
+        self._stub_token_response(mock_session_cls, 400, {'error': 'unauthorized_client'})
+        with pytest.raises(requests.HTTPError, match="not allowed to use the password grant. Use grant_type"):
+            create_oauth_token('password', 'client_id', 'secret', username='user', password='pass', retry=False)
+
+    @mock.patch('plaidcloud.rpc.create_oauth_token.requests.Session')
+    def test_password_grant_401_unauthorized_client_unchanged(self, mock_session_cls):
+        """A bad client secret is a 401 unauthorized_client; it must not be reported as a refused grant."""
+        response = self._stub_token_response(mock_session_cls, 401, {'error': 'unauthorized_client'})
+        with pytest.raises(requests.HTTPError) as exc:
+            create_oauth_token('password', 'client_id', 'bad', username='user', password='pass', retry=False)
+        assert exc.value.response is response
+        assert 'client_credentials' not in str(exc.value)
+
+    @mock.patch('plaidcloud.rpc.create_oauth_token.requests.Session')
+    def test_password_grant_400_invalid_grant_unchanged(self, mock_session_cls):
+        response = self._stub_token_response(mock_session_cls, 400, {'error': 'invalid_grant'})
+        with pytest.raises(requests.HTTPError) as exc:
+            create_oauth_token('password', 'client_id', 'secret', username='user', password='bad', retry=False)
+        assert exc.value.response is response
+        assert 'client_credentials' not in str(exc.value)
+
+    @mock.patch('plaidcloud.rpc.create_oauth_token.requests.Session')
+    def test_password_grant_400_non_json_body_unchanged(self, mock_session_cls):
+        response = self._stub_token_response(mock_session_cls, 400)
+        response.json.side_effect = ValueError('not json')
+        with pytest.raises(requests.HTTPError) as exc:
+            create_oauth_token('password', 'client_id', 'secret', username='user', password='pass', retry=False)
+        assert exc.value.response is response
+        assert 'client_credentials' not in str(exc.value)
+
+    @mock.patch('plaidcloud.rpc.create_oauth_token.requests.Session')
+    def test_password_grant_400_non_dict_body_unchanged(self, mock_session_cls):
+        response = self._stub_token_response(mock_session_cls, 400, ['unauthorized_client'])
+        with pytest.raises(requests.HTTPError) as exc:
+            create_oauth_token('password', 'client_id', 'secret', username='user', password='pass', retry=False)
+        assert exc.value.response is response
+        assert 'client_credentials' not in str(exc.value)
+
+    @mock.patch('plaidcloud.rpc.create_oauth_token.requests.Session')
+    def test_client_credentials_unauthorized_client_unchanged(self, mock_session_cls):
+        self._stub_token_response(mock_session_cls, 400, {'error': 'unauthorized_client'})
+        with pytest.raises(requests.HTTPError) as exc:
+            create_oauth_token('client_credentials', 'client_id', 'secret', retry=False)
+        assert 'password grant' not in str(exc.value)
 
 
 class TestRefreshToken:

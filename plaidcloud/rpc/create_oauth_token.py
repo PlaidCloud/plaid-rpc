@@ -83,13 +83,15 @@ def refresh_token(grant_type: str, client_id: str, refresh_token: str, uri: str 
         return response.json()
 
 
-def create_oauth_token(grant_type, client_id, client_secret, scopes='openid', username=None, password=None,
-                       uri='https://auth.plaidcloud.com/', realm="PlaidCloud", proxy_settings=None, verify=True,
-                       retry=True,
-                       ):
+def create_oauth_token(grant_type: str, client_id: str, client_secret: str, scopes: str = 'openid',
+                       username: str | None = None, password: str | None = None,
+                       uri: str = 'https://auth.plaidcloud.com/', realm: str = "PlaidCloud",
+                       proxy_settings: dict[str, str] | None = None, verify: bool = True,
+                       retry: bool = True,
+                       ) -> dict:
     """Attempts to create an Oauth2 auth token using the provided data
 
-    This is designed primarily for password-type grants, but should work for client credentials as well.
+    Use client credentials grants; password grants only work for clients that have direct access grants enabled.
     Auth code and implicit grants require a more complex process that involves setting up a redirect URI,
     The aim of this method is to provide a shortcut for creating password/client credentials grants
 
@@ -141,17 +143,28 @@ def create_oauth_token(grant_type, client_id, client_secret, scopes='openid', us
         }
 
     with requests.Session() as session:
-        if not retry:
-            retry = 0
-        else:
-            retry = Retry()
-        adapter = HTTPAdapter(max_retries=retry)
+        adapter = HTTPAdapter(max_retries=Retry() if retry else 0)
         session.mount('http://', adapter)
         session.mount('https://', adapter)
 
         response = session.post(
             token_url, headers=headers, data=payload, proxies=proxy_settings, verify=verify, timeout=(5, 5),
         )
+        if grant_type == 'password' and response.status_code == 400:
+            try:
+                body = response.json()
+            except ValueError:  # non-JSON 400 body: fall through to raise_for_status
+                body = None
+            if isinstance(body, dict) and body.get('error') == 'unauthorized_client':
+                # Keycloak returns 400 unauthorized_client when directAccessGrantsEnabled is off for the client
+                detail = body.get('error_description')
+                raise requests.HTTPError(
+                    "This client is not allowed to use the password grant"
+                    + (f" ({detail})" if detail else "")
+                    + ". Use grant_type='client_credentials' with a client id and secret created for a "
+                    "service account instead, and drop the username and password.",
+                    response=response,
+                )
         response.raise_for_status()
         token = response.json()
         return token
