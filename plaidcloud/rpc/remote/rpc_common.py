@@ -3,6 +3,7 @@
 
 # import sys
 import asyncio
+import inspect
 import itertools
 import numbers
 import operator
@@ -245,7 +246,7 @@ async def call_as_coroutine(function, default_error, use_thread, is_streamed, sy
             user_hint = ''.join(traceback.format_exception_only(exc)).strip()
         return f'{default_error}: {user_hint}' if default_error else f'Unexpected error: {user_hint}'
     try:
-        if asyncio.iscoroutinefunction(function):
+        if inspect.iscoroutinefunction(function):
             try:
                 if use_thread and not is_streamed:
                     def run_in_thread():

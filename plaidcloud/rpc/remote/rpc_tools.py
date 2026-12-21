@@ -2,6 +2,7 @@
 # coding=utf-8
 
 import asyncio
+import inspect
 import os
 import types
 import tempfile
@@ -41,7 +42,7 @@ def direct_rpc(auth_id, method, params, logger=None, call_id=None):
     if logger:
         logger.info(f'Start "{method}" {call_id if call_id is not None else ""}')
     try:
-        if asyncio.iscoroutinefunction(callable_object):
+        if inspect.iscoroutinefunction(callable_object):
             result = asyncio.run(callable_object(auth_id=auth_id, **params))
         else:
             result = callable_object(auth_id=auth_id, **params)
@@ -64,7 +65,7 @@ async def direct_rpc_async(auth_id, method, params, logger=None, call_id=None):
     if logger:
         logger.info(f'Start "{method}" {call_id if call_id is not None else ""}')
     try:
-        if asyncio.iscoroutinefunction(callable_object):
+        if inspect.iscoroutinefunction(callable_object):
             if use_thread:
                 def run_in_thread():
                     return asyncio.run(callable_object(auth_id=auth_id, **params))
