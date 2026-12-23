@@ -109,6 +109,7 @@ class TestAnalyzeType:
         ('uniqueidentifier', 'text'),
         ('bit', 'numeric'),
         ('object', 'text'),
+        ('str', 'text'),
         ('array', 'text'),
         ('array<float>', 'vector'),
         ('ARRAY<FLOAT>', 'vector'),
@@ -301,6 +302,17 @@ class TestSqlalchemyFromDtype:
 
     def test_text_is_bounded_unicode(self):
         assert isinstance(sqlalchemy_from_dtype('text'), PlaidUnicode)
+
+    @pytest.mark.parametrize('dtype', ['object', 'str'])
+    def test_pandas_text_dtypes_have_no_length_limit(self, dtype):
+        assert sqlalchemy_from_dtype(dtype) is TEXT
+
+    def test_a_pandas_text_column_converts_the_same_on_every_pandas(self):
+        """The installed pandas names the dtype: 'object' on pandas 2, 'str' on pandas 3."""
+        import pandas
+        dtype = pandas.DataFrame({'name': ['East', None]}).dtypes['name']
+        assert analyze_type(dtype) == 'text'
+        assert sqlalchemy_from_dtype(dtype) is TEXT
 
     def test_unknown_dtype_is_refused(self):
         # Was: a bare RegexMapKeyError carrying only the key and no context.
@@ -1171,9 +1183,14 @@ class TestMasterEquivalence:
         # change is deliberate rather than noticed in a parquet file.
         assert str(arrow_type_from_analyze_type(dtype)) == arrow_str
 
-    @pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32', 'uint64', 'str'])
+    @pytest.mark.parametrize('dtype', ['object', 'str'])
     @_REQUIRES_JSON
-    def test_unsigned_and_str_spellings_now_refuse(self, dtype):
+    def test_pandas_text_dtypes_are_strings(self, dtype):
+        assert str(arrow_type_from_analyze_type(dtype)) == 'string'
+
+    @pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32', 'uint64'])
+    @_REQUIRES_JSON
+    def test_unsigned_spellings_now_refuse(self, dtype):
         # Master produced a correct arrow type for these; no analyze dtype is unsigned,
         # so reaching here means a caller passed a numpy dtype rather than a column's.
         with pytest.raises(UnsupportedDtype):
