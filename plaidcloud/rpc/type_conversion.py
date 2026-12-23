@@ -65,7 +65,7 @@ _ANALYZE_TYPE = regex_map({
         r'^bool$': 'boolean',
         r'^boolean$': 'boolean',
         r'^s\d+': 'text',
-        r'^object$': 'text',
+        r'^(?:object|str)$': 'text',
         r'^[n]?text.*$': 'text',  # text + ntext
         r'^[n]?char': 'text',  # char + nchar
         r'^nvarchar(\([0-9]*\))*': 'text',
@@ -567,6 +567,8 @@ def analyze_type(dtype):
         'text'
         >>> analyze_type('nvarchar(5000)')
         'text'
+        >>> analyze_type('str')
+        'text'
         >>> analyze_type('smallint')
         'smallint'
         >>> analyze_type('jsonb')
@@ -632,7 +634,7 @@ _sqlalchemy_from_dtype = regex_map({
     r'^s256$': PlaidUnicode(256),
     r'^s512$': PlaidUnicode(512),
     r'^s1024$': PlaidUnicode(1024),
-    r'^object$': TEXT,
+    r'^(?:object|str)$': TEXT,
     r'^text$':  PlaidUnicode(4000),
     r'^varchar$': TEXT,
     r'^string$': PlaidUnicode(4000),
@@ -691,7 +693,15 @@ def sqlalchemy_from_dtype(dtype):
         dtype (str): a string that we're going to try to interpret as a dtype
     Raises:
         UnsupportedDtype: If `dtype` has no sqlalchemy type
+    Note:
+        A pandas text column has dtype 'object' on pandas 2 and 'str' on pandas 3, so
+        both give TEXT. 'string' and 'text' give PlaidUnicode(4000), which SQL Server
+        and HANA enforce as a length limit.
     Examples:
+        >>> sqlalchemy_from_dtype('object')
+        <class 'sqlalchemy.sql.sqltypes.TEXT'>
+        >>> sqlalchemy_from_dtype('str')
+        <class 'sqlalchemy.sql.sqltypes.TEXT'>
         >>> sqlalchemy_from_dtype('time')
         <class 'sqlalchemy.sql.sqltypes.Time'>
         >>> sqlalchemy_from_dtype('timestamp')

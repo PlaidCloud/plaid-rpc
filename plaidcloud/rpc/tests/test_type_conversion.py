@@ -1,36 +1,54 @@
 #!/usr/bin/env python
-# coding=utf-8
 
 from unittest import mock
 
 import pytest
-from sqlalchemy import BIGINT, FLOAT, INTEGER, SMALLINT, TEXT, Boolean, Date, Double, Interval, Time
+from sqlalchemy import (
+    BIGINT,
+    FLOAT,
+    INTEGER,
+    SMALLINT,
+    TEXT,
+    Boolean,
+    Date,
+    Double,
+    Interval,
+    Time,
+)
 from sqlalchemy.sql.sqltypes import LargeBinary
 
 from plaidcloud.rpc import type_conversion
+from plaidcloud.rpc.database import (
+    GUIDHyphens,
+    PlaidCurrency,
+    PlaidGeography,
+    PlaidGeometry,
+    PlaidJSON,
+    PlaidNumeric,
+    PlaidTimestamp,
+    PlaidTinyInt,
+    PlaidUnicode,
+    PlaidVector,
+)
+from plaidcloud.rpc.functions import RegexMapKeyError
+from plaidcloud.rpc.messytables.core import Cell
 from plaidcloud.rpc.type_conversion import (
     DTYPES,
+    TYPES,
+    BoolType,
     Dtype,
     UnsupportedDtype,
     admit_dtype,
-    require_dtype_capability,
     analyze_type,
+    arrow_type_from_analyze_type,
+    date_format_from_datetime_format,
     pandas_dtype_from_sql,
-    sqlalchemy_from_dtype,
     postgres_to_python_date_format,
     python_to_postgres_date_format,
-    date_format_from_datetime_format,
-    arrow_type_from_analyze_type,
-    BoolType,
-    TYPES,
+    require_dtype_capability,
+    sqlalchemy_from_dtype,
     type_guess,
 )
-from plaidcloud.rpc.messytables.core import Cell
-from plaidcloud.rpc.database import (
-    PlaidNumeric, PlaidCurrency, PlaidTimestamp, PlaidJSON, GUIDHyphens,
-    PlaidUnicode, PlaidTinyInt, PlaidGeometry, PlaidGeography, PlaidVector,
-)
-from plaidcloud.rpc.functions import RegexMapKeyError
 
 
 class TestAnalyzeType:
@@ -91,6 +109,7 @@ class TestAnalyzeType:
         ('uniqueidentifier', 'text'),
         ('bit', 'numeric'),
         ('object', 'text'),
+        ('str', 'text'),
         ('array', 'text'),
         ('array<float>', 'vector'),
         ('ARRAY<FLOAT>', 'vector'),
@@ -283,6 +302,17 @@ class TestSqlalchemyFromDtype:
 
     def test_text_is_bounded_unicode(self):
         assert isinstance(sqlalchemy_from_dtype('text'), PlaidUnicode)
+
+    @pytest.mark.parametrize('dtype', ['object', 'str'])
+    def test_pandas_text_dtypes_have_no_length_limit(self, dtype):
+        assert sqlalchemy_from_dtype(dtype) is TEXT
+
+    def test_a_pandas_text_column_converts_the_same_on_every_pandas(self):
+        """The installed pandas names the dtype: 'object' on pandas 2, 'str' on pandas 3."""
+        import pandas
+        dtype = pandas.DataFrame({'name': ['East', None]}).dtypes['name']
+        assert analyze_type(dtype) == 'text'
+        assert sqlalchemy_from_dtype(dtype) is TEXT
 
     def test_unknown_dtype_is_refused(self):
         # Was: a bare RegexMapKeyError carrying only the key and no context.
@@ -485,9 +515,11 @@ class TestArrowTypeFromAnalyzeType:
                 raise ImportError('No pyarrow')
             return real_import(name, *args, **kwargs)
 
-        with mock.patch.object(builtins, '__import__', side_effect=fake_import):
-            with pytest.raises(ImportError, match='full install'):
-                arrow_type_from_analyze_type('text')
+        with (
+            mock.patch.object(builtins, '__import__', side_effect=fake_import),
+            pytest.raises(ImportError, match='full install'),
+        ):
+            arrow_type_from_analyze_type('text')
 
 
 class TestArrowTypeForNumericDtypes:
@@ -607,7 +639,10 @@ class TestTypeGuess:
     def test_types_constant(self):
         # Ensure the TYPES list is populated as expected
         from plaidcloud.rpc.messytables.types import (
-            StringType, IntegerType, DecimalType, DateType,
+            DateType,
+            DecimalType,
+            IntegerType,
+            StringType,
         )
         assert StringType in TYPES
         assert IntegerType in TYPES
@@ -1148,9 +1183,14 @@ class TestMasterEquivalence:
         # change is deliberate rather than noticed in a parquet file.
         assert str(arrow_type_from_analyze_type(dtype)) == arrow_str
 
-    @pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32', 'uint64', 'str'])
+    @pytest.mark.parametrize('dtype', ['object', 'str'])
     @_REQUIRES_JSON
-    def test_unsigned_and_str_spellings_now_refuse(self, dtype):
+    def test_pandas_text_dtypes_are_strings(self, dtype):
+        assert str(arrow_type_from_analyze_type(dtype)) == 'string'
+
+    @pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32', 'uint64'])
+    @_REQUIRES_JSON
+    def test_unsigned_spellings_now_refuse(self, dtype):
         # Master produced a correct arrow type for these; no analyze dtype is unsigned,
         # so reaching here means a caller passed a numpy dtype rather than a column's.
         with pytest.raises(UnsupportedDtype):
