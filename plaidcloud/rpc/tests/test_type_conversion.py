@@ -77,12 +77,19 @@ class TestAnalyzeType:
         ('int64', 'bigint'),
         ('bigserial', 'bigint'),
         ('float64', 'numeric'),
+        ('float32', 'numeric'),
+        ('float16', 'numeric'),
         ('numeric', 'numeric'),
         ('decimal', 'numeric'),
-        ('double', 'numeric'),
-        ('double precision', 'numeric'),
+        ('decimal(38,10)', 'numeric'),
+        ('double', 'double'),
+        ('DOUBLE PRECISION', 'double'),
+        ('double precision', 'double'),
+        ('float', 'double'),
+        ('float4', 'double'),
+        ('float8', 'double'),
         ('money', 'numeric'),
-        ('real', 'numeric'),
+        ('real', 'double'),
         ('timestamp', 'timestamp'),
         ('timestamp without timezone', 'timestamp'),
         ('timestamp with timezone', 'timestamp'),
@@ -955,6 +962,9 @@ class TestAdmitDtype:
 
     def test_source_spelling_resolves(self):
         assert admit_dtype('NVARCHAR(500)', 'test').pandas == 'object'
+
+    def test_double_is_admitted(self):
+        assert admit_dtype('double', 'test').pandas == 'float64'
 
     def test_undeclared_is_refused_with_context(self):
         with pytest.raises(UnsupportedDtype) as exc_info:
