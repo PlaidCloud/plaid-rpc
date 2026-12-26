@@ -81,10 +81,11 @@ _ANALYZE_TYPE = regex_map({
         r'^int64$': 'bigint',  # 8 bytes
         r'^bigint$': 'bigint',
         r'^bigint.*': 'bigint',
+        r'^float[48]?$': 'double',  # SQL spellings; pandas float16/32/64 stay numeric below
         r'^float\d*': 'numeric',
         r'^numeric.*': 'numeric',
         r'^decimal.*': 'numeric',
-        r'^double(?: precision)?$': 'numeric',
+        r'^double(?: precision)?$': 'double',
         r'^number$': 'numeric',
         r'^serial$': 'integer',
         r'^bigserial$': 'bigint',
@@ -100,7 +101,7 @@ _ANALYZE_TYPE = regex_map({
         r'^xml$': 'text',
         r'^uuid$': 'uuid',
         r'^(?:small)?money$': 'numeric',  # money + smallmoney
-        r'^real$': 'numeric',
+        r'^real$': 'double',
         r'^json.*$': 'json',
         r'^cidr$': 'text',
         r'^inet$': 'text',
@@ -563,6 +564,8 @@ def analyze_type(dtype):
         'timestamp'
         >>> analyze_type('float64')
         'numeric'
+        >>> analyze_type('double precision')
+        'double'
         >>> analyze_type('nvarchar')
         'text'
         >>> analyze_type('nvarchar(5000)')
