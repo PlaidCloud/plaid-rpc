@@ -16,6 +16,7 @@ import yaml
 import glob
 
 from plaidcloud.rpc.file_helpers import makedirs
+from plaidcloud.rpc.hub_token import hub_token_provider
 
 __author__ = 'Paul Morel'
 __copyright__ = 'Copyright 2010-2020, Tartan Solutions, Inc'
@@ -248,7 +249,8 @@ class PlaidConfig:
             auth_token (str, optional): a bearer token. Required with rpc_uri unless token_provider is given.
             token_provider (callable, optional): returns a bearer token, called per request. Use where the
                 token varies over the life of the connection (per-viewer sessions, refresh ahead of expiry).
-                Takes precedence over auth_token, from any configuration source.
+                Takes precedence over auth_token, from any configuration source. In a JupyterHub notebook
+                configured by its environment, it defaults to one that renews the token through the hub.
             workspace_uuid (str, optional): workspace/tenant id. Requires rpc_uri.
             project_id (str, optional): project id. Requires rpc_uri. Callers that never name a project
                 may omit it; the project_id property still raises if something later needs one.
@@ -458,6 +460,7 @@ class PlaidConfig:
             _init_direct_params()
             _init_plaidcloud_config()
         elif _check_environment_variables():
+            self.token_provider = self.token_provider or hub_token_provider(self.auth_token)
             _init_plaidcloud_config()
         else:
             _init_local_config()
