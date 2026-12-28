@@ -1,5 +1,3 @@
-#!/usr/bin/env python
-# coding=utf-8
 """The PlaidCloud access token of a JupyterHub notebook's user, renewed through the hub."""
 
 import base64
