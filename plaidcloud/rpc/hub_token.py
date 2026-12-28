@@ -1,13 +1,12 @@
 """The PlaidCloud access token of a JupyterHub notebook's user, renewed through the hub."""
 
-import base64
 import functools
-import json
 import logging
 import os
 import threading
 import time
 
+import jwt
 import requests
 
 logger = logging.getLogger(__name__)
@@ -18,13 +17,30 @@ _TOKEN_REFRESH_MARGIN_SECONDS = 60
 _TOKEN_ASK_INTERVAL_SECONDS = 10
 
 
-def _token_expiry(token: str | None) -> float:
-    """The token's `exp`, unverified: it only decides when to ask for the next. 0 for anything that is not a JWT."""
+#: Held by the thread that asks the hub.
+_ask_lock = threading.Lock()
+
+
+def _forget_the_parents_lock() -> None:  # pragma: no cover - runs only in a forked child, which reports no coverage
+    """The thread that asks the hub is not in a forked child, so a lock it holds there would never be released."""
+    global _ask_lock
+    _ask_lock = threading.Lock()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_forget_the_parents_lock)
+
+
+def _claims(token: str | None) -> dict:
+    """The token's claims, unverified: PlaidCloud verifies it. Empty for anything that is not a JWT."""
     try:
-        payload = token.split('.')[1]
-        return float(json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['exp'])
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-        return 0
+        return jwt.decode(token, options={'verify_signature': False})
+    except jwt.InvalidTokenError:
+        return {}
+
+
+def _time_left(token: str | None) -> float:
+    return _claims(token).get('exp', 0) - time.time()
 
 
 class PlaidCloudTokenFromHub:
@@ -39,25 +55,26 @@ class PlaidCloudTokenFromHub:
     def __init__(self, token: str) -> None:
         self._token = token
         self._ask_after = 0.0
-        self._lock = threading.Lock()
+        self._problem = None
 
     def __call__(self) -> str:
-        time_left = _token_expiry(self._token) - time.time()
+        time_left = _time_left(self._token)
+        lock = _ask_lock
         # One thread asks. The others wait for its answer only if the token they have no longer works.
-        if time_left <= _TOKEN_REFRESH_MARGIN_SECONDS and self._lock.acquire(blocking=time_left <= 0):
+        if time_left <= _TOKEN_REFRESH_MARGIN_SECONDS and lock.acquire(blocking=time_left <= 0):
             try:
                 if time.monotonic() >= self._ask_after:
                     self._token = self._ask_hub_for_token() or self._token
-                    time_left = _token_expiry(self._token) - time.time()
+                    time_left = _time_left(self._token)
                     # The hub may have answered the same token, so ask again no later than when it expires.
                     self._ask_after = time.monotonic() + (
                         min(time_left, _TOKEN_ASK_INTERVAL_SECONDS) if time_left > 0 else _TOKEN_ASK_INTERVAL_SECONDS)
             finally:
-                self._lock.release()
+                lock.release()
         return self._token
 
-    @staticmethod
-    def _ask_hub_for_token() -> str | None:
+    def _ask_hub_for_token(self) -> str | None:
+        """The hub's token if it is one to use. Logs why not, once for as long as the reason stays the same."""
         try:
             response = requests.get(
                 f"{os.environ['JUPYTERHUB_API_URL']}/plaidcloud/token",
@@ -67,13 +84,19 @@ class PlaidCloudTokenFromHub:
             )
             response.raise_for_status()
             token = response.json()['access_token']
-            problem = 'it has no unexpired token' if _token_expiry(token) <= time.time() else None
+            if _time_left(token) <= 0:
+                problem = 'it has no unexpired token'
+            elif _claims(token).get('sub') != _claims(self._token).get('sub'):
+                problem = 'it answered for another user'  # KEYCLOAK_ACCESS_TOKEN was changed to someone else's
+            else:
+                problem = None
         except (requests.RequestException, KeyError, TypeError) as exc:
             token, problem = None, type(exc).__name__
-        if problem:
+        if problem and problem != self._problem:
             logger.warning('JupyterHub did not renew the PlaidCloud token (%s). If calls fail with a 401, sign in to '
                            'JupyterHub again and restart your server.', problem)
-        return token
+        self._problem = problem
+        return None if problem else token
 
 
 @functools.lru_cache(maxsize=1)
