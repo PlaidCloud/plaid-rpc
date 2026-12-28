@@ -1,11 +1,13 @@
-import base64
 import json
 import os
+import signal
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
+import jwt
 import pytest
 import requests
 
@@ -16,8 +18,7 @@ from plaidcloud.rpc.rpc_connect import Connect
 
 def _jwt(expires_in, now=None, **claims):
     exp = int(time.time() if now is None else now) + expires_in
-    payload = base64.urlsafe_b64encode(json.dumps({'exp': exp, **claims}).encode()).decode().rstrip('=')
-    return f'header.{payload}.signature'
+    return jwt.encode({'exp': exp, 'sub': 'jane', **claims}, 'a secret of at least 32 bytes, for HS256')
 
 
 @pytest.fixture
@@ -36,18 +37,16 @@ def hub(monkeypatch):
     return get
 
 
+@pytest.fixture
+def now(monkeypatch):
+    """The clock hub_token reads, as a list whose one item is the time."""
+    now = [1_000_000.0]
+    monkeypatch.setattr(hub_token, 'time', mock.MagicMock(time=lambda: now[0], monotonic=lambda: now[0]))
+    return now
+
+
 def _provider():
-    return PlaidCloudTokenFromHub(os.environ.get('KEYCLOAK_ACCESS_TOKEN', 'NOT SET'))
-
-
-@pytest.mark.parametrize('name', ['', 'a', 'ab', 'abc'])  # every length of base64 padding
-def test_token_expiry_reads_exp(name):
-    assert hub_token._token_expiry(_jwt(300, 1_000_000, name=name)) == 1_000_300
-
-
-@pytest.mark.parametrize('token', [None, 'NOT SET', 'a.b.c', 'a.!.c', 'a.e30.c'])  # e30 is {}
-def test_token_expiry_of_anything_else_is_0(token):
-    assert hub_token._token_expiry(token) == 0
+    return PlaidCloudTokenFromHub(os.environ['KEYCLOAK_ACCESS_TOKEN'])
 
 
 class TestPlaidCloudTokenFromHub:
@@ -59,8 +58,9 @@ class TestPlaidCloudTokenFromHub:
         assert [provider(), provider()] == [fresh, fresh]
         hub.assert_called_once()
         assert hub.call_args.args == ('http://hub:8081/hub/api/plaidcloud/token',)
-        assert hub.call_args.kwargs['headers'] == {'Authorization': 'token server-token'}
-        assert hub.call_args.kwargs['allow_redirects'] is False
+        assert hub.call_args.kwargs == {
+            'headers': {'Authorization': 'token server-token'}, 'timeout': 10, 'allow_redirects': False,
+        }
 
     def test_a_token_with_time_left_is_used_without_asking(self, hub, monkeypatch):
         token = _jwt(300)
@@ -76,18 +76,31 @@ class TestPlaidCloudTokenFromHub:
         hub.assert_called_once()  # not again on every request
         assert 'restart your server' in logger.warning.call_args.args[0]
 
-    @pytest.mark.parametrize('body', [{'access_token': None}, {}, [], None])
-    def test_a_hub_that_answers_no_token_leaves_the_old_one_and_says_so(self, hub, body):
+    @pytest.mark.parametrize('body', [
+        {'access_token': None}, {'access_token': 'garbage'}, {'access_token': _jwt(-5)}, {}, [], None,
+        {'access_token': _jwt(300, sub='someone else')},
+    ])
+    @pytest.mark.parametrize('time_left', [-10, 30])
+    def test_an_answer_that_is_no_use_leaves_the_old_one_and_says_so(self, hub, monkeypatch, body, time_left):
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(time_left))
         hub.return_value.json.return_value = body
         with mock.patch.object(hub_token, 'logger') as logger:
             assert _provider()() == os.environ['KEYCLOAK_ACCESS_TOKEN']
         logger.warning.assert_called_once()
 
-    def test_a_hub_that_answers_an_expired_token_says_so(self, hub):
-        hub.return_value.json.return_value = {'access_token': _jwt(-5)}
+    def test_a_problem_is_logged_again_only_after_it_changes_or_clears(self, hub, now, monkeypatch):
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(-10, now[0]))
+        renewed = mock.MagicMock(**{'json.return_value': {'access_token': _jwt(5, now[0] + 40)}})
+        hub.side_effect = [requests.HTTPError, requests.HTTPError, requests.ConnectionError, requests.ConnectionError,
+                           renewed, requests.ConnectionError]
+        provider = _provider()
+        logged = []
         with mock.patch.object(hub_token, 'logger') as logger:
-            _provider()()
-        assert logger.warning.call_args.args[1:] == ('it has no unexpired token',)
+            for _ in range(6):
+                provider()
+                logged.append(logger.warning.call_count)
+                now[0] += 10
+        assert logged == [1, 1, 2, 2, 2, 3]
 
     def test_a_token_about_to_expire_is_replaced(self, hub, monkeypatch):
         monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(30))
@@ -95,25 +108,23 @@ class TestPlaidCloudTokenFromHub:
         hub.return_value.json.return_value = {'access_token': fresh}
         assert _provider()() == fresh
 
-    def test_the_hub_is_asked_again_no_later_than_expiry(self, hub, monkeypatch):
-        """The hub renews a token only once it has expired, so asked before that it answers the same one."""
-        now = [1_000_000.0]
-        clock = mock.MagicMock(time=lambda: now[0], monotonic=lambda: now[0])
-        monkeypatch.setattr(hub_token, 'time', clock)
-        old, fresh = _jwt(3, now[0]), _jwt(300, now[0])
-        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', old)
-        hub.return_value.json.side_effect = [{'access_token': old}, {'access_token': fresh}]
+    @pytest.mark.parametrize('held, answered, wait', [
+        (30, 30, 10),
+        (3, 3, 3),  # the hub renews a token only once it has expired, so it answers the same one until then
+        (-10, 4, 4),
+        (-10, -10, 10),
+    ])
+    def test_the_hub_is_asked_again_after_10_seconds_or_at_expiry(self, hub, now, monkeypatch, held, answered, wait):
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(held, now[0]))
+        hub.return_value.json.return_value = {'access_token': _jwt(answered, now[0])}
         provider = _provider()
-        assert [provider(), provider()] == [old, old]
+        provider()
+        now[0] += wait - 0.5
+        provider()
         hub.assert_called_once()
-        now[0] += 3
-        assert provider() == fresh
-
-    def test_a_start_up_token_that_is_not_a_jwt_is_replaced(self, hub, monkeypatch):
-        monkeypatch.delenv('KEYCLOAK_ACCESS_TOKEN')
-        fresh = _jwt(300)
-        hub.return_value.json.return_value = {'access_token': fresh}
-        assert _provider()() == fresh
+        now[0] += 0.5
+        provider()
+        assert hub.call_count == 2
 
     def test_a_slow_hub_holds_up_only_the_thread_that_asks_while_the_token_works(self, hub, monkeypatch):
         old, fresh = _jwt(30), _jwt(300)
@@ -150,16 +161,42 @@ class TestPlaidCloudTokenFromHub:
         assert answers == [fresh] * 8
         hub.assert_called_once()
 
-    def test_an_unreachable_hub_is_asked_again_later(self, hub, monkeypatch):
-        monkeypatch.setattr(hub_token, '_TOKEN_ASK_INTERVAL_SECONDS', 0)
-        fresh = _jwt(300)
-        answer = mock.MagicMock(**{'json.return_value': {'access_token': fresh}})
-        hub.side_effect = [requests.ConnectionError('http://hub:8081'), answer]
-        provider = _provider()
+    def test_a_warning_names_the_error_by_type_alone(self, hub):
+        """Its text can hold the hub's address."""
+        hub.side_effect = requests.ConnectionError('http://hub:8081')
         with mock.patch.object(hub_token, 'logger') as logger:
-            assert provider() == os.environ['KEYCLOAK_ACCESS_TOKEN']
-            assert provider() == fresh
-        assert logger.warning.call_args.args[1:] == ('ConnectionError',)  # the type alone, never the hub's address
+            _provider()()
+        assert logger.warning.call_args.args[1:] == ('ConnectionError',)
+
+    @pytest.mark.skipif(not hasattr(os, 'fork'), reason='needs fork')
+    @pytest.mark.skipif(sys.platform == 'darwin', reason='macOS can abort a forked child of a threaded process')
+    def test_a_child_forked_while_a_thread_asks_can_ask(self, hub):
+        fresh = _jwt(300)
+        asked, answer = threading.Event(), threading.Event()
+
+        def slow(*args, **kwargs):
+            asked.set()
+            answer.wait(10)
+            raise requests.ConnectionError
+
+        hub.side_effect = slow
+        provider = _provider()
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(provider)
+            try:
+                assert asked.wait(5)
+                pid = os.fork()
+                if not pid:  # pragma: no cover - the child
+                    signal.alarm(5)  # ends a child that waits for the lock
+                    status = 1
+                    try:
+                        hub_token.requests.get = lambda *args, **kwargs: mock.Mock(json=lambda: {'access_token': fresh})
+                        status = 0 if provider() == fresh else 1
+                    finally:
+                        os._exit(status)
+                assert os.waitpid(pid, 0)[1] == 0
+            finally:
+                answer.set()
 
 
 class TestConnect:
