@@ -13,8 +13,8 @@ logger = logging.getLogger(__name__)
 
 #: Ask the hub for the next token this long before the current one expires.
 _TOKEN_REFRESH_MARGIN_SECONDS = 60
-#: The longest wait before the hub is asked again. It is shorter when the token expires sooner, since the hub renews a
-#: token only once it has expired.
+#: From then on, the longest wait before the hub is asked again. It is shorter when the token expires sooner, since the
+#: hub renews a token only once it has expired.
 _TOKEN_ASK_INTERVAL_SECONDS = 10
 
 
@@ -67,25 +67,31 @@ class PlaidCloudTokenFromHub:
     def __call__(self) -> str:
         time_left = _time_left(self._token)
         lock = _ask_lock
-        new_problem = None
+        problem_changed = renewed = False
+        problem = None
         # One thread asks. The others wait for its answer only if the token they have no longer works.
         if time_left <= _TOKEN_REFRESH_MARGIN_SECONDS and lock.acquire(blocking=time_left <= 0):
             try:
                 if time.monotonic() >= self._ask_after:
                     token, problem = self._ask_hub_for_token()
+                    renewed = token not in (None, self._token)
                     self._token = token or self._token
                     time_left = _time_left(self._token)
                     # The hub may have answered the same token, so ask again no later than when it expires.
                     self._ask_after = time.monotonic() + (
                         min(time_left, _TOKEN_ASK_INTERVAL_SECONDS) if time_left > 0 else _TOKEN_ASK_INTERVAL_SECONDS)
-                    if problem != self._problem:
-                        self._problem = new_problem = problem
+                    problem_changed = problem != self._problem
+                    self._problem = problem
             finally:
                 lock.release()
         # Only once the lock is released: `LogHandler` sends a record to PlaidCloud, which calls this provider again.
-        if new_problem:
+        if problem_changed and problem:
             logger.warning('JupyterHub did not renew the PlaidCloud token (%s). If calls fail with a 401, sign in to '
-                           'JupyterHub again and restart your server.', new_problem)
+                           'JupyterHub again and restart your server.', problem)
+        elif problem_changed:
+            logger.info('JupyterHub answers for the PlaidCloud token again')
+        elif renewed:
+            logger.debug('JupyterHub renewed the PlaidCloud token')
         return self._token
 
     def _ask_hub_for_token(self) -> tuple[str | None, str | None]:
@@ -94,7 +100,7 @@ class PlaidCloudTokenFromHub:
             response = requests.get(
                 f"{os.environ['JUPYTERHUB_API_URL']}/plaidcloud/token",
                 headers={'Authorization': f"token {os.environ['JUPYTERHUB_API_TOKEN']}"},
-                timeout=10,
+                timeout=10 if _time_left(self._token) <= 0 else 3,  # a token that still works is not worth a long wait
                 allow_redirects=False,
             )
             response.raise_for_status()
@@ -114,13 +120,14 @@ class PlaidCloudTokenFromHub:
 
 @functools.lru_cache(maxsize=1)
 def _shared_provider(token: str) -> PlaidCloudTokenFromHub:
-    """One provider for every connection in the process, so that a new connection starts with the renewed token."""
+    """One provider for the connections that start with this token, so that a new one starts with the renewed token. Only
+    the latest starting token's provider is kept."""
     return PlaidCloudTokenFromHub(token)
 
 
 def hub_token_provider(auth_token: str) -> PlaidCloudTokenFromHub | None:
     """The `token_provider` for a connection the environment configures with `auth_token`. None unless this is a
-    JupyterHub notebook and that is the token the hub gave it: one the user set instead is left alone."""
+    JupyterHub notebook and `auth_token` is what KEYCLOAK_ACCESS_TOKEN holds: any other token is left alone."""
     if (os.environ.get('__PLAID_JUPYTER__') == 'True'
             and os.environ.get('JUPYTERHUB_API_URL')
             and os.environ.get('KEYCLOAK_ACCESS_TOKEN') == auth_token):

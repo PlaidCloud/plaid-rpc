@@ -123,9 +123,32 @@ class TestPlaidCloudTokenFromHub:
             thread.join(5)
             assert not thread.is_alive()
         finally:
+            if thread.is_alive():  # let it finish: it holds the handler's lock, which the interpreter takes as it exits
+                hub_token._ask_lock.release()
+                thread.join(5)
             hub_token.logger.removeHandler(handler)
         send.assert_called_once()
         hub.assert_called_once()
+
+    @pytest.mark.parametrize('time_left, timeout', [(-10, 10), (30, 3)])
+    def test_the_hub_gets_less_time_to_answer_while_the_token_works(self, hub, monkeypatch, time_left, timeout):
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(time_left))
+        hub.side_effect = requests.Timeout
+        _provider()()
+        assert hub.call_args.kwargs['timeout'] == timeout
+
+    def test_a_renewal_and_a_recovery_are_logged(self, hub, now, monkeypatch):
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(-10, now[0]))
+        renewed = [mock.MagicMock(**{'json.return_value': {'access_token': _jwt(5, now[0] + 10 * n)}}) for n in (0, 2)]
+        hub.side_effect = [renewed[0], _refusal(500), renewed[1]]
+        provider = _provider()
+        logged = []
+        with mock.patch.object(hub_token, 'logger') as logger:
+            for _ in range(3):
+                provider()
+                logged.append((logger.debug.call_count, logger.warning.call_count, logger.info.call_count))
+                now[0] += 10
+        assert logged == [(1, 0, 0), (1, 1, 0), (1, 1, 1)]
 
     def test_a_problem_is_logged_again_only_after_it_changes_or_clears(self, hub, now, monkeypatch):
         monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(-10, now[0]))
