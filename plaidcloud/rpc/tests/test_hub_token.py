@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import signal
 import sys
@@ -13,12 +14,21 @@ import requests
 
 from plaidcloud.rpc import hub_token
 from plaidcloud.rpc.hub_token import PlaidCloudTokenFromHub
+from plaidcloud.rpc.logger import LogHandler
 from plaidcloud.rpc.rpc_connect import Connect
 
 
 def _jwt(expires_in, now=None, **claims):
     exp = int(time.time() if now is None else now) + expires_in
     return jwt.encode({'exp': exp, 'sub': 'jane', **claims}, 'a secret of at least 32 bytes, for HS256')
+
+
+def _refusal(status, body=None):
+    """A real response, so that its own `raise_for_status` decides."""
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps(body).encode()
+    return response
 
 
 @pytest.fixture
@@ -68,17 +78,20 @@ class TestPlaidCloudTokenFromHub:
         assert _provider()() == token
         hub.assert_not_called()
 
-    def test_a_hub_without_the_route_leaves_the_old_one_and_says_so(self, hub):
-        hub.return_value.raise_for_status.side_effect = requests.HTTPError('404')
+    @pytest.mark.parametrize('status', [403, 404, 500])
+    def test_a_refusal_leaves_the_old_one_and_names_the_status(self, hub, status):
+        hub.return_value = _refusal(status, {'access_token': _jwt(300)})
         provider = _provider()
         with mock.patch.object(hub_token, 'logger') as logger:
             assert provider() == provider() == os.environ['KEYCLOAK_ACCESS_TOKEN']
         hub.assert_called_once()  # not again on every request
+        logger.warning.assert_called_once_with(mock.ANY, f'HTTP {status}')
         assert 'restart your server' in logger.warning.call_args.args[0]
 
     @pytest.mark.parametrize('body', [
         {'access_token': None}, {'access_token': 'garbage'}, {'access_token': _jwt(-5)}, {}, [], None,
-        {'access_token': _jwt(300, sub='someone else')},
+        {'access_token': _jwt(300, sub='someone else')}, {'access_token': _jwt(300, iss='another realm')},
+        {'access_token': _jwt(300, azp='another client')}, {'access_token': '\ud800'},
     ])
     @pytest.mark.parametrize('time_left', [-10, 30])
     def test_an_answer_that_is_no_use_leaves_the_old_one_and_says_so(self, hub, monkeypatch, body, time_left):
@@ -88,10 +101,36 @@ class TestPlaidCloudTokenFromHub:
             assert _provider()() == os.environ['KEYCLOAK_ACCESS_TOKEN']
         logger.warning.assert_called_once()
 
+    def test_a_token_that_names_no_user_is_refused_even_for_one_that_names_none(self, hub, monkeypatch):
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(-10, sub=''))
+        hub.return_value.json.return_value = {'access_token': _jwt(300, sub='')}
+        assert _provider()() == os.environ['KEYCLOAK_ACCESS_TOKEN']
+
+    def test_a_log_handler_that_calls_plaidcloud_does_not_block(self, hub, monkeypatch):
+        """LogHandler sends the warning through a connection that asks this same provider for its token."""
+        hub.return_value = _refusal(404)
+        rpc = Connect()
+        send = mock.Mock(side_effect=ConnectionAbortedError)
+        monkeypatch.setattr(requests.Session, 'send', send)
+        monkeypatch.setattr(hub_token.logger, 'propagate', False)
+        # `emit` reports its own failure through the root logger; keep that off a handler of ours.
+        monkeypatch.setattr(logging, 'exception', mock.Mock())
+        handler = LogHandler(rpc=rpc)
+        hub_token.logger.addHandler(handler)
+        try:
+            thread = threading.Thread(target=rpc.token_provider, daemon=True)
+            thread.start()
+            thread.join(5)
+            assert not thread.is_alive()
+        finally:
+            hub_token.logger.removeHandler(handler)
+        send.assert_called_once()
+        hub.assert_called_once()
+
     def test_a_problem_is_logged_again_only_after_it_changes_or_clears(self, hub, now, monkeypatch):
         monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(-10, now[0]))
         renewed = mock.MagicMock(**{'json.return_value': {'access_token': _jwt(5, now[0] + 40)}})
-        hub.side_effect = [requests.HTTPError, requests.HTTPError, requests.ConnectionError, requests.ConnectionError,
+        hub.side_effect = [_refusal(404), _refusal(404), requests.ConnectionError, requests.ConnectionError,
                            renewed, requests.ConnectionError]
         provider = _provider()
         logged = []
@@ -102,11 +141,12 @@ class TestPlaidCloudTokenFromHub:
                 now[0] += 10
         assert logged == [1, 1, 2, 2, 2, 3]
 
-    def test_a_token_about_to_expire_is_replaced(self, hub, monkeypatch):
-        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(30))
-        fresh = _jwt(300)
+    @pytest.mark.parametrize('time_left, asks', [(61, False), (60, True)])
+    def test_a_token_is_replaced_from_a_minute_before_it_expires(self, hub, now, monkeypatch, time_left, asks):
+        held, fresh = _jwt(time_left, now[0]), _jwt(300, now[0])
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', held)
         hub.return_value.json.return_value = {'access_token': fresh}
-        assert _provider()() == fresh
+        assert _provider()() == (fresh if asks else held)
 
     @pytest.mark.parametrize('held, answered, wait', [
         (30, 30, 10),
