@@ -378,6 +378,7 @@ def arrow_type_from_analyze_type(dtype: str, use_decimal_type: bool = False):
             json_,
             list_,
             string,
+            timestamp,
         )
     except ImportError as exc:
         raise ImportError('Use of this method requires full install. Try running `pip install plaid-rpc[full]`') from exc
@@ -408,6 +409,10 @@ def arrow_type_from_analyze_type(dtype: str, use_decimal_type: bool = False):
         return string()
     if use_decimal_type and key in _DECIMAL_DTYPES:
         return decimal128(38, 10)
+    if np_type.startswith('datetime64'):
+        # Microseconds, not the pandas dtype's seconds: a staged column cast to timestamp[s] drops
+        # 13:14:15.123456 to 13:14:15 without an error. Every target timestamp holds microseconds.
+        return timestamp('us')
     return from_numpy_dtype(np_type.lower())
 
 # Mapping of PostgreSQL date format specifiers to Python's datetime format specifiers
