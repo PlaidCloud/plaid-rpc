@@ -1161,14 +1161,26 @@ class TestMasterEquivalence:
         ('numeric', 'double'),
         ('smallint', 'int16'),
         ('text', 'string'),
-        ('time', 'timestamp[s]'),
-        ('timestamp', 'timestamp[s]'),
+        ('time', 'timestamp[us]'),
+        ('timestamp', 'timestamp[us]'),
         ('tinyint', 'int8'),
         ('varchar', 'string'),
     ])
     @_REQUIRES_JSON
     def test_parquet_write_shape_is_unchanged(self, dtype, arrow_str):
         assert str(arrow_type_from_analyze_type(dtype)) == arrow_str
+
+    @pytest.mark.parametrize('dtype', ['timestamp', 'TIMESTAMP WITHOUT TIME ZONE', 'datetime'])
+    @_REQUIRES_JSON
+    def test_staged_timestamp_keeps_microseconds(self, dtype):
+        # Master staged timestamp[s], and the import's safe=False cast dropped
+        # 13:14:15.123456 to 13:14:15 without an error.
+        import datetime
+
+        import pyarrow as pa
+        value = datetime.datetime(2026, 1, 2, 13, 14, 15, 123456)
+        staged = pa.array([value], pa.timestamp('us')).cast(arrow_type_from_analyze_type(dtype), safe=False)
+        assert staged[0].as_py() == value
 
     @pytest.mark.parametrize('dtype', ['serial', 'bigserial'])
     @_REQUIRES_JSON
